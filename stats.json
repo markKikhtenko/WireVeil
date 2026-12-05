@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "built_at": {
-    "utc": "2026-12-05T08:08:50Z",
-    "msk": "2026-12-05T11:08:50+03:00"
+    "utc": "2026-12-05T20:45:32Z",
+    "msk": "2026-12-05T23:45:32+03:00"
   },
   "sources": [
     {
@@ -11,11 +11,11 @@
       "priority": 100,
       "enabled": true,
       "status": "ok",
-      "lines": 145,
-      "recognized": 139,
-      "valid": 98,
-      "rejected": 41,
-      "selected": 44
+      "lines": 139,
+      "recognized": 133,
+      "valid": 94,
+      "rejected": 39,
+      "selected": 35
     },
     {
       "id": "igareck-mixed-blacklist",
@@ -23,11 +23,11 @@
       "priority": 95,
       "enabled": true,
       "status": "ok",
-      "lines": 1423,
-      "recognized": 1414,
-      "valid": 1237,
-      "rejected": 177,
-      "selected": 294
+      "lines": 1082,
+      "recognized": 1074,
+      "valid": 913,
+      "rejected": 161,
+      "selected": 187
     },
     {
       "id": "wlunlocker-blacklist-vpn1",
@@ -35,11 +35,11 @@
       "priority": 90,
       "enabled": true,
       "status": "ok",
-      "lines": 165,
-      "recognized": 162,
-      "valid": 162,
+      "lines": 155,
+      "recognized": 152,
+      "valid": 152,
       "rejected": 0,
-      "selected": 31
+      "selected": 50
     },
     {
       "id": "flat447-blacklist-lte",
@@ -47,11 +47,11 @@
       "priority": 85,
       "enabled": true,
       "status": "ok",
-      "lines": 184,
-      "recognized": 179,
-      "valid": 179,
+      "lines": 171,
+      "recognized": 166,
+      "valid": 166,
       "rejected": 0,
-      "selected": 72
+      "selected": 109
     },
     {
       "id": "wlunlocker-blacklist-vpn2",
@@ -59,11 +59,11 @@
       "priority": 80,
       "enabled": true,
       "status": "ok",
-      "lines": 192,
-      "recognized": 189,
-      "valid": 189,
+      "lines": 199,
+      "recognized": 196,
+      "valid": 196,
       "rejected": 0,
-      "selected": 56
+      "selected": 68
     },
     {
       "id": "radikal-verified",
@@ -71,11 +71,11 @@
       "priority": 70,
       "enabled": true,
       "status": "ok",
-      "lines": 1107,
-      "recognized": 1097,
-      "valid": 1090,
-      "rejected": 7,
-      "selected": 573
+      "lines": 1081,
+      "recognized": 1071,
+      "valid": 1061,
+      "rejected": 10,
+      "selected": 557
     },
     {
       "id": "morpheus-tuic",
@@ -95,11 +95,11 @@
       "priority": 50,
       "enabled": true,
       "status": "ok",
-      "lines": 2431,
-      "recognized": 2434,
-      "valid": 2423,
-      "rejected": 11,
-      "selected": 1336
+      "lines": 2459,
+      "recognized": 2457,
+      "valid": 2437,
+      "rejected": 20,
+      "selected": 1468
     },
     {
       "id": "wuge0-free-nodes",
@@ -120,11 +120,11 @@
       "priority": 40,
       "enabled": true,
       "status": "ok",
-      "lines": 2556,
+      "lines": 2604,
       "recognized": 200,
       "valid": 200,
       "rejected": 0,
-      "selected": 32
+      "selected": 35
     },
     {
       "id": "learnli-free-nodes",
@@ -132,11 +132,11 @@
       "priority": 35,
       "enabled": true,
       "status": "ok",
-      "lines": 11736,
-      "recognized": 209,
-      "valid": 207,
-      "rejected": 2,
-      "selected": 125
+      "lines": 12167,
+      "recognized": 250,
+      "valid": 246,
+      "rejected": 4,
+      "selected": 144
     },
     {
       "id": "bily1258-beimi",
@@ -144,11 +144,11 @@
       "priority": 30,
       "enabled": true,
       "status": "ok",
-      "lines": 9969,
-      "recognized": 682,
-      "valid": 679,
+      "lines": 9833,
+      "recognized": 670,
+      "valid": 667,
       "rejected": 3,
-      "selected": 594
+      "selected": 583
     },
     {
       "id": "delta-kronecker-v2ray-config",
@@ -173,68 +173,68 @@
       "recognized": 594,
       "valid": 591,
       "rejected": 3,
-      "selected": 405
+      "selected": 408
     }
   ],
-  "recognized_keys": 7568,
-  "valid_keys_before_deduplication": 7324,
-  "rejected_keys": 244,
-  "duplicates_removed": 3376,
-  "semantic_duplicates_removed": 1047,
-  "endpoint_duplicates_removed": 2329,
-  "eligible_keys_before_mix": 3828,
+  "recognized_keys": 7232,
+  "valid_keys_before_deduplication": 6992,
+  "rejected_keys": 240,
+  "duplicates_removed": 2961,
+  "semantic_duplicates_removed": 893,
+  "endpoint_duplicates_removed": 2068,
+  "eligible_keys_before_mix": 3910,
   "mix_target": null,
-  "total_keys": 3828,
+  "total_keys": 3910,
   "keys_by_protocol": {
-    "vless": 1485,
-    "trojan": 778,
-    "shadowsocks": 509,
-    "vmess": 401,
+    "vless": 1493,
+    "trojan": 852,
+    "shadowsocks": 503,
+    "vmess": 437,
     "hysteria": 0,
-    "hysteria2": 389,
+    "hysteria2": 359,
     "tuic": 266
   },
   "selected_keys_by_source": {
-    "igareck-blacklist-mobile": 44,
-    "igareck-mixed-blacklist": 294,
-    "wlunlocker-blacklist-vpn1": 31,
-    "flat447-blacklist-lte": 72,
-    "wlunlocker-blacklist-vpn2": 56,
-    "radikal-verified": 573,
+    "igareck-blacklist-mobile": 35,
+    "igareck-mixed-blacklist": 187,
+    "wlunlocker-blacklist-vpn1": 50,
+    "flat447-blacklist-lte": 109,
+    "wlunlocker-blacklist-vpn2": 68,
+    "radikal-verified": 557,
     "morpheus-tuic": 266,
-    "argh94-all-config": 1336,
+    "argh94-all-config": 1468,
     "wuge0-free-nodes": 0,
-    "sakazxc1400-free-vpn-sub": 32,
-    "learnli-free-nodes": 125,
-    "bily1258-beimi": 594,
+    "sakazxc1400-free-vpn-sub": 35,
+    "learnli-free-nodes": 144,
+    "bily1258-beimi": 583,
     "delta-kronecker-v2ray-config": 0,
-    "hezhanleiok-freesub": 405
+    "hezhanleiok-freesub": 408
   },
   "change": {
-    "added": 1334,
-    "removed": 1335,
-    "net": -1
+    "added": 1202,
+    "removed": 1120,
+    "net": 82
   },
   "changes_by_protocol": {
     "vless": {
-      "added": 630,
-      "removed": 561,
-      "net": 69
+      "added": 620,
+      "removed": 612,
+      "net": 8
     },
     "trojan": {
-      "added": 213,
-      "removed": 187,
-      "net": 26
+      "added": 142,
+      "removed": 68,
+      "net": 74
     },
     "shadowsocks": {
-      "added": 114,
-      "removed": 117,
-      "net": -3
+      "added": 102,
+      "removed": 108,
+      "net": -6
     },
     "vmess": {
-      "added": 226,
-      "removed": 266,
-      "net": -40
+      "added": 218,
+      "removed": 182,
+      "net": 36
     },
     "hysteria": {
       "added": 0,
@@ -242,47 +242,47 @@
       "net": 0
     },
     "hysteria2": {
-      "added": 137,
-      "removed": 189,
-      "net": -52
+      "added": 120,
+      "removed": 150,
+      "net": -30
     },
     "tuic": {
-      "added": 14,
-      "removed": 15,
-      "net": -1
+      "added": 0,
+      "removed": 0,
+      "net": 0
     }
   },
   "geography": {
-    "ru_excluded": 120,
-    "unknown_kept": 1873,
-    "non_ru_kept": 1955
+    "ru_excluded": 121,
+    "unknown_kept": 1916,
+    "non_ru_kept": 1994
   },
   "preserved_protocol_files": [],
   "output_files": {
     "subscription.txt": {
-      "keys": 3828,
-      "bytes": 813176,
-      "sha256": "a0defaf75750293651b20bc0e7ffc87a9a052f2d26a0c0646787be8c288cf6e8"
+      "keys": 3910,
+      "bytes": 824176,
+      "sha256": "cb668b55db78635ca80fb717178b395bb056ff371b8f9e36213fb51be42ef22a"
     },
     "vless.txt": {
-      "keys": 1485,
-      "bytes": 349451,
-      "sha256": "1cd3e17565d75634b3c33899064b9ea8397c542c466ab9d47818910deaf84373"
+      "keys": 1493,
+      "bytes": 345518,
+      "sha256": "fc570165e3d884d80f71ca5116388162f68939d7d7882109f86f8f5f072dcd61"
     },
     "trojan.txt": {
-      "keys": 778,
-      "bytes": 133813,
-      "sha256": "6bd1d679b74c0d907e6135b26bee72ce897f88b2654e5a5fb0daaf5970856ee2"
+      "keys": 852,
+      "bytes": 144813,
+      "sha256": "e879be49832062f9dfae3450b1b2fbad9f849a89cc8fcdbece747128ceeebbc3"
     },
     "shadowsocks.txt": {
-      "keys": 509,
-      "bytes": 53594,
-      "sha256": "375a1d277274b8235211169527b32612c61c375af7ee5ccc125b518d79c7a49a"
+      "keys": 503,
+      "bytes": 54409,
+      "sha256": "2a3182137ba50fe89babe79a9b82629dc840d773dd0d1e5b7c16c3a09362d64c"
     },
     "vmess.txt": {
-      "keys": 401,
-      "bytes": 146727,
-      "sha256": "59dfd7ac35c6b0a8a42f5f319e2b393cb01d6add5fc1d565c9c28f42e58a5744"
+      "keys": 437,
+      "bytes": 157622,
+      "sha256": "4c80628269164ffc45369505756c9388ce8dd04196b471b2b31c45cd64c9af0d"
     },
     "hysteria.txt": {
       "keys": 0,
@@ -290,9 +290,9 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "hysteria2.txt": {
-      "keys": 389,
-      "bytes": 64644,
-      "sha256": "c3516fe13226d9e529e70a8910cbf781f559d52671601de7d92820c131a8e80f"
+      "keys": 359,
+      "bytes": 56867,
+      "sha256": "ae9838dd822baf23ec8ab65d4fc085f62a158390a57b5fbe039df051e963bcdf"
     },
     "tuic.txt": {
       "keys": 266,
