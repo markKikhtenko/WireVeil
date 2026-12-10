@@ -64,6 +64,7 @@ UTLS_FINGERPRINTS = {
     "random",
     "randomized",
 }
+NAIVE_SCHEMES = frozenset({"naive+https", "naive+quic"})
 
 
 class HealthCheckError(RuntimeError):
@@ -188,6 +189,45 @@ def _tls_from_query(
             reality_options["short_id"] = short_id
         tls["reality"] = reality_options
     return tls
+
+
+def parse_checker_uri(uri: str) -> build.ParsedURI:
+    """Parse Checker-only protocols without extending the public collector."""
+    if not uri or any(character in uri for character in "\r\n\x00"):
+        raise build.ValidationError("empty or multiline URI")
+    parsed = urllib.parse.urlsplit(uri)
+    scheme = parsed.scheme.casefold()
+    if scheme not in NAIVE_SCHEMES:
+        return build.parse_uri(uri)
+    if not parsed.hostname:
+        raise build.ValidationError("NaiveProxy requires a server")
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise build.ValidationError("invalid NaiveProxy port") from exc
+    if not 1 <= port <= 65535:
+        raise build.ValidationError("invalid NaiveProxy port")
+    username = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    semantic_query = tuple(
+        sorted(
+            (key.casefold(), value)
+            for key, value in urllib.parse.parse_qsl(
+                html.unescape(parsed.query), keep_blank_values=True
+            )
+            if key.casefold() not in build.DECORATIVE_QUERY_KEYS
+        )
+    )
+    identity = (
+        "naive",
+        parsed.hostname,
+        port,
+        username,
+        password,
+        scheme == "naive+quic",
+        semantic_query,
+    )
+    return build.ParsedURI(uri, "naive", parsed.hostname, port, identity)
 
 
 def _transport(
@@ -431,8 +471,61 @@ def _tuic_outbound(uri: str, tag: str) -> dict:
     return outbound
 
 
+def _naive_outbound(uri: str, tag: str, parsed_uri: build.ParsedURI) -> dict:
+    parsed = urllib.parse.urlsplit(uri)
+    query = _query(uri)
+    outbound: dict[str, object] = {
+        "type": "naive",
+        "tag": tag,
+        "server": parsed_uri.server,
+        "server_port": parsed_uri.port,
+        "username": urllib.parse.unquote(parsed.username or ""),
+        "password": urllib.parse.unquote(parsed.password or ""),
+        "quic": parsed.scheme.casefold() == "naive+quic",
+        "tls": _tls_from_query(query, enabled=True),
+    }
+    extra_headers = _first(query, "extra-headers", "extra_headers")
+    if extra_headers:
+        headers: dict[str, str] = {}
+        for line in extra_headers.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            name, separator, value = line.partition(":")
+            if not separator or not name.strip():
+                raise UnsupportedConfig("invalid NaiveProxy extra header")
+            headers[name.strip()] = value.strip()
+        outbound["extra_headers"] = headers
+    concurrency = _first(query, "insecure-concurrency", "insecure_concurrency")
+    if concurrency:
+        try:
+            parsed_concurrency = int(concurrency)
+        except ValueError as exc:
+            raise UnsupportedConfig("invalid NaiveProxy insecure concurrency") from exc
+        if parsed_concurrency < 0:
+            raise UnsupportedConfig("invalid NaiveProxy insecure concurrency")
+        outbound["insecure_concurrency"] = parsed_concurrency
+    for query_keys, output_key in (
+        (("stream-receive-window", "stream_receive_window"), "stream_receive_window"),
+        (
+            ("quic-session-receive-window", "quic_session_receive_window"),
+            "quic_session_receive_window",
+        ),
+    ):
+        value = _first(query, *query_keys)
+        if value:
+            outbound[output_key] = value
+    if _truthy(_first(query, "udp-over-tcp", "udp_over_tcp", "uot")):
+        outbound["udp_over_tcp"] = True
+    congestion = _first(
+        query, "quic-congestion-control", "quic_congestion_control"
+    ).casefold()
+    if congestion:
+        if congestion not in {"bbr", "bbr2", "cubic", "reno"}:
+            raise UnsupportedConfig("invalid NaiveProxy QUIC congestion control")
+        outbound["quic_congestion_control"] = congestion
+    return outbound
+
+
 def uri_to_outbound(uri: str, tag: str) -> tuple[str, dict]:
-    parsed_uri = build.parse_uri(uri)
+    parsed_uri = parse_checker_uri(uri)
     converters = {
         "vless": lambda: _vless_outbound(uri, tag),
         "trojan": lambda: _trojan_outbound(uri, tag),
@@ -440,6 +533,7 @@ def uri_to_outbound(uri: str, tag: str) -> tuple[str, dict]:
         "vmess": lambda: _vmess_outbound(uri, tag),
         "hysteria2": lambda: _hysteria2_outbound(uri, tag),
         "tuic": lambda: _tuic_outbound(uri, tag),
+        "naive": lambda: _naive_outbound(uri, tag, parsed_uri),
     }
     converter = converters.get(parsed_uri.protocol)
     if converter is None:
@@ -456,7 +550,7 @@ def collect_targets(lines: Sequence[str]) -> tuple[list[ProbeTarget], Counter]:
             protocol, outbound = uri_to_outbound(uri, tag)
         except (build.ValidationError, HealthCheckError, ValueError, TypeError, KeyError):
             try:
-                protocol = build.parse_uri(uri).protocol
+                protocol = parse_checker_uri(uri).protocol
             except build.ValidationError:
                 protocol = "invalid"
             unsupported[protocol] += 1

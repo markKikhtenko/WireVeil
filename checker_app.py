@@ -4027,7 +4027,7 @@ class WireVeilChecker(tk.Tk):
                 delays.append(result.delay_ms)
         elif result.error:
             state["error"] = result.error
-        parsed = build.parse_uri(result.target.uri)
+        parsed = healthcheck.parse_checker_uri(result.target.uri)
         endpoint = f"{parsed.server}:{parsed.port}"
         delays = state["delays"] if isinstance(state["delays"], list) else []
         if delays:
@@ -4100,7 +4100,7 @@ class WireVeilChecker(tk.Tk):
             if index in self.table_items:
                 continue
             try:
-                parsed = build.parse_uri(uri)
+                parsed = healthcheck.parse_checker_uri(uri)
             except build.ValidationError:
                 continue
             values = (
@@ -4145,7 +4145,7 @@ class WireVeilChecker(tk.Tk):
             ),
         )
         for result in ordered:
-            parsed = build.parse_uri(result.target.uri)
+            parsed = healthcheck.parse_checker_uri(result.target.uri)
             endpoint = f"{parsed.server}:{parsed.port}"
             if result.target.index in fast_ids:
                 tag = "fast"

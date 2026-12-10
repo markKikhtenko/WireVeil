@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import concurrent.futures
 import json
+import re
 import socket
 import subprocess
 import tempfile
@@ -23,6 +26,16 @@ from scripts import build, healthcheck
 MAX_SUBSCRIPTION_BYTES = 32 * 1024 * 1024
 USER_AGENT = "WireVeil-Portable-Checker/1.0"
 SPEED_TEST_URL = "https://speed.cloudflare.com/__down"
+CHECKER_SCHEME_PATTERN = (
+    r"(?:naive\+https|naive\+quic|vless|trojan|ss|vmess|"
+    r"hysteria2|hysteria|hy2|tuic)"
+)
+CHECKER_URI_RE = re.compile(
+    rf"(?i){CHECKER_SCHEME_PATTERN}://.*?"
+    rf"(?={CHECKER_SCHEME_PATTERN}://|[\s<>\"']|$)"
+)
+BASE64_TEXT_RE = re.compile(r"^[A-Za-z0-9+/=_\-\s]+$")
+HTTP_URL_RE = re.compile(r"(?i)https?://[^\s<>\"']+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,11 +67,57 @@ class LocalCheckError(RuntimeError):
     pass
 
 
+def _safe_subscription_error(error: object) -> str:
+    text = str(error).replace("\r", " ").replace("\n", " ")
+    return HTTP_URL_RE.sub("<redacted-url>", text)[:240]
+
+
 @dataclasses.dataclass(frozen=True)
 class ImportedSubscription:
     lines: tuple[str, ...]
     rejected: int = 0
     duplicates: int = 0
+
+
+def _mix_active_results(
+    results: Sequence[healthcheck.ProbeResult],
+) -> list[healthcheck.ProbeResult]:
+    endpoint_winners: dict[tuple[str, str, int], healthcheck.ProbeResult] = {}
+    active = sorted(
+        (result for result in results if result.active),
+        key=lambda item: (
+            item.delay_ms if item.delay_ms is not None else 2**63 - 1,
+            item.target.index,
+        ),
+    )
+    for result in active:
+        parsed = healthcheck.parse_checker_uri(result.target.uri)
+        endpoint_winners.setdefault(build.endpoint_identity(parsed), result)
+
+    protocol_order = (*build.PROTOCOL_FILES, "naive")
+    groups = {protocol: [] for protocol in protocol_order}
+    for result in endpoint_winners.values():
+        groups.setdefault(result.target.protocol, []).append(result)
+    for group in groups.values():
+        group.sort(
+            key=lambda item: (
+                item.delay_ms if item.delay_ms is not None else 2**63 - 1,
+                item.target.index,
+            )
+        )
+    active_protocols = [protocol for protocol in protocol_order if groups[protocol]]
+    offsets = {protocol: 0 for protocol in active_protocols}
+    mixed: list[healthcheck.ProbeResult] = []
+    while True:
+        added = False
+        for protocol in active_protocols:
+            offset = offsets[protocol]
+            if offset < len(groups[protocol]):
+                mixed.append(groups[protocol][offset])
+                offsets[protocol] += 1
+                added = True
+        if not added:
+            return mixed
 
 
 @dataclasses.dataclass(frozen=True)
@@ -72,7 +131,7 @@ class CheckReport:
 
     @property
     def active_results(self) -> tuple[healthcheck.ProbeResult, ...]:
-        return tuple(healthcheck._mix_active(self.results))
+        return tuple(_mix_active_results(self.results))
 
     def fast_results(self, max_latency_ms: int) -> tuple[healthcheck.ProbeResult, ...]:
         if max_latency_ms < 1:
@@ -107,13 +166,34 @@ class ServiceResult:
     error: str | None = None
 
 
+def _extract_checker_uris(text: str) -> list[str]:
+    direct = CHECKER_URI_RE.findall(text)
+    if direct:
+        return direct
+    stripped = text.strip()
+    if stripped and BASE64_TEXT_RE.fullmatch(stripped):
+        compact = "".join(stripped.split())
+        padded = compact + "=" * (-len(compact) % 4)
+        try:
+            decoded = base64.b64decode(
+                padded.encode("ascii"), altchars=b"-_", validate=True
+            ).decode("utf-8-sig")
+        except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError):
+            pass
+        else:
+            wrapped = CHECKER_URI_RE.findall(decoded)
+            if wrapped:
+                return wrapped
+    return build.extract_uris(text)
+
+
 def parse_subscription_text(text: str) -> ImportedSubscription:
     """Parse plain, Base64-wrapped, or config-embedded share links."""
-    candidates = build.extract_uris(text.lstrip("\ufeff"))
+    candidates = _extract_checker_uris(text.lstrip("\ufeff"))
     if not candidates:
         raise LocalCheckError(
             "Поддерживаемые ссылки не найдены. Нужны VLESS, Trojan, "
-            "Shadowsocks, VMess, Hysteria2 или TUIC share-ссылки."
+            "Shadowsocks, VMess, Hysteria2, TUIC или NaïveProxy share-ссылки."
         )
 
     lines: list[str] = []
@@ -122,7 +202,7 @@ def parse_subscription_text(text: str) -> ImportedSubscription:
     duplicates = 0
     for uri in candidates:
         try:
-            build.parse_uri(uri)
+            healthcheck.parse_checker_uri(uri)
         except build.ValidationError:
             rejected += 1
             continue
@@ -177,7 +257,9 @@ def fetch_subscription(url: str, *, timeout: float = 25.0) -> ImportedSubscripti
     except LocalCheckError:
         raise
     except (OSError, ValueError, urllib.error.URLError) as exc:
-        raise LocalCheckError(f"Не удалось загрузить подписку: {exc}") from exc
+        raise LocalCheckError(
+            f"Не удалось загрузить подписку: {_safe_subscription_error(exc)}"
+        ) from exc
     return parse_subscription_text(_decode_subscription(body))
 
 

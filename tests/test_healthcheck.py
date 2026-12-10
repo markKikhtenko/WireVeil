@@ -115,6 +115,7 @@ class ConversionTests(unittest.TestCase):
             "vmess": vmess_uri(),
             "hysteria2": "hy2://secret@hy.example.com:443?sni=cdn.example.com&insecure=1",
             "tuic": f"tuic://{UUID1}:secret@tuic.example.com:443?congestion_control=bbr&sni=cdn.example.com",
+            "naive": "naive+https://alice:secret@naive.example.com:443#Naive",
         }
         for protocol, uri in samples.items():
             with self.subTest(protocol=protocol):
@@ -122,6 +123,22 @@ class ConversionTests(unittest.TestCase):
                 self.assertEqual(protocol, actual_protocol)
                 self.assertEqual(protocol, outbound["type"])
                 self.assertEqual("test", outbound["tag"])
+
+    def test_naive_quic_credentials_and_tls_options_are_preserved(self):
+        uri = (
+            "naive+quic://alice:p%40ss@naive.example.com:8443?"
+            "sni=cover.example.com&insecure_concurrency=2#Naive"
+        )
+
+        protocol, outbound = healthcheck.uri_to_outbound(uri, "test-naive")
+
+        self.assertEqual("naive", protocol)
+        self.assertEqual("alice", outbound["username"])
+        self.assertEqual("p@ss", outbound["password"])
+        self.assertTrue(outbound["quic"])
+        self.assertEqual(8443, outbound["server_port"])
+        self.assertEqual("cover.example.com", outbound["tls"]["server_name"])
+        self.assertEqual(2, outbound["insecure_concurrency"])
 
     def test_xhttp_is_explicitly_not_marked_as_testable(self):
         uri = f"vless://{UUID1}@edge.example.com:443?security=tls&type=xhttp"

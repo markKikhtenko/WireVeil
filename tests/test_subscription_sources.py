@@ -1,6 +1,8 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import local_checker
 from subscription_sources import (
@@ -9,6 +11,7 @@ from subscription_sources import (
     load_subscription_sources,
     save_subscription_sources,
     selected_sources_identity,
+    source_name_from_url,
     subscription_sources_from_file,
     subscription_url_list_text,
 )
@@ -44,6 +47,45 @@ class SubscriptionSourcePersistenceTests(unittest.TestCase):
         )
 
         self.assertEqual("https://example.com:8443/sub", source.display)
+
+    def test_naive_endpoint_display_and_generated_name_hide_path_secrets(self):
+        url = (
+            "https://private.example/naive/v1/"
+            "private-user-token/private-password-token#Naive"
+        )
+        source = SubscriptionSource("private-naive", "Unsafe", "url", url)
+
+        self.assertEqual(
+            "https://private.example/naive/v1/<redacted>", source.display
+        )
+        self.assertEqual("private.example · NaïveProxy", source_name_from_url(url))
+        self.assertNotIn("private-password-token", source.display)
+
+    def test_loading_saved_naive_source_replaces_legacy_secret_name(self):
+        url = (
+            "https://private.example/naive/v1/"
+            "private-user-token/private-password-token#Naive"
+        )
+        payload = {
+            "version": 1,
+            "sources": [
+                {
+                    "id": "legacy-naive",
+                    "name": "private.example · private-password-token",
+                    "kind": "url",
+                    "value": url,
+                    "selected": True,
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sources.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            loaded = load_subscription_sources(path)
+
+        self.assertEqual("private.example · NaïveProxy", loaded[0].name)
+        self.assertNotIn("private-password-token", loaded[0].name)
 
     def test_identity_uses_only_selected_sources(self):
         first = SubscriptionSource("one", "One", "url", "https://one.test/sub")
@@ -136,6 +178,38 @@ class SubscriptionSourceImportTests(unittest.TestCase):
 
         with self.assertRaises(local_checker.LocalCheckError):
             import_subscription_sources(sources)
+
+    def test_naive_source_failure_does_not_repeat_path_secret(self):
+        source = SubscriptionSource(
+            "private-naive",
+            "private.example · private-password-token",
+            "url",
+            "https://private.example/naive/v1/"
+            "private-user-token/private-password-token#Naive",
+        )
+        original_import = local_checker.import_subscription
+
+        def import_or_fail(value: str):
+            if value.startswith("https://"):
+                raise local_checker.LocalCheckError("invalid subscription")
+            return original_import(value)
+
+        with mock.patch.object(
+            local_checker,
+            "import_subscription",
+            side_effect=import_or_fail,
+        ):
+            _imported, failures = import_subscription_sources(
+                (
+                    source,
+                    SubscriptionSource(
+                        "valid", "Valid", "text", vless_uri("valid.example")
+                    ),
+                )
+            )
+
+        self.assertEqual("private.example · NaïveProxy", failures[0][0])
+        self.assertNotIn("private-password-token", str(failures))
 
 
 if __name__ == "__main__":

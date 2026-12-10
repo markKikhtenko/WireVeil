@@ -17,6 +17,25 @@ SOURCES_VERSION = 1
 MAX_SOURCES = 200
 MAX_URL_LIST_BYTES = 1024 * 1024
 VALID_SOURCE_KINDS = {"url", "file", "text"}
+NAIVE_SUBSCRIPTION_PREFIX = ("naive", "v1")
+
+
+def _is_private_naive_subscription_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    parts = tuple(part.casefold() for part in parsed.path.split("/") if part)
+    return len(parts) >= 4 and parts[:2] == NAIVE_SUBSCRIPTION_PREFIX
+
+
+def _safe_url_display(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or parsed.netloc
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    path = "/naive/v1/<redacted>" if _is_private_naive_subscription_url(url) else (parsed.path or "/")
+    return urllib.parse.urlunsplit((parsed.scheme, host, path, "", ""))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -40,14 +59,9 @@ class SubscriptionSource:
         if self.kind != "url":
             return "Сохранённое содержимое"
         try:
-            parsed = urllib.parse.urlsplit(self.value)
+            return _safe_url_display(self.value)
         except ValueError:
             return self.value
-        host = parsed.hostname or parsed.netloc
-        if parsed.port:
-            host = f"{host}:{parsed.port}"
-        path = parsed.path or "/"
-        return urllib.parse.urlunsplit((parsed.scheme, host, path, "", ""))
 
 
 def new_source_id() -> str:
@@ -59,8 +73,10 @@ def source_name_from_url(url: str) -> str:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return "Подписка"
-    path_name = Path(urllib.parse.unquote(parsed.path)).name
     host = parsed.hostname or "Подписка"
+    if _is_private_naive_subscription_url(url):
+        return f"{host} · NaïveProxy"
+    path_name = Path(urllib.parse.unquote(parsed.path)).name
     return f"{host} · {path_name}" if path_name else host
 
 
@@ -167,6 +183,8 @@ def load_subscription_sources(path: Path) -> list[SubscriptionSource]:
         ):
             continue
         known_ids.add(source_id)
+        if kind == "url" and _is_private_naive_subscription_url(value):
+            name = source_name_from_url(value)
         sources.append(
             SubscriptionSource(
                 source_id=source_id,
@@ -249,7 +267,12 @@ def import_subscription_sources(
                 else local_checker.import_subscription(source.value)
             )
         except (local_checker.LocalCheckError, OSError) as exc:
-            failures.append((source.name, str(exc)))
+            safe_name = (
+                source_name_from_url(source.value)
+                if source.kind == "url" and _is_private_naive_subscription_url(source.value)
+                else source.name
+            )
+            failures.append((safe_name, str(exc)))
             continue
         rejected += imported.rejected
         duplicates += imported.duplicates

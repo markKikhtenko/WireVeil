@@ -7,7 +7,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from scripts import healthcheck, local_checker
+from scripts import build, healthcheck, local_checker
 from tests.test_build import UUID1, UUID2
 
 
@@ -32,6 +32,25 @@ class SubscriptionImportTests(unittest.TestCase):
             "trojan://secret@two.example.com:443?security=tls",
         ]
         wrapped = base64.b64encode("\n".join(lines).encode()).decode()
+        self.assertEqual(tuple(lines), local_checker.parse_subscription_text(wrapped).lines)
+
+    def test_base64_naive_subscription_is_supported_in_first_tab(self):
+        naive = "naive+https://alice:secret@naive.example.com:443#Naive"
+        wrapped = base64.b64encode(naive.encode()).decode()
+
+        imported = local_checker.parse_subscription_text(wrapped)
+
+        self.assertEqual((naive,), imported.lines)
+        with self.assertRaises(build.ValidationError):
+            build.parse_uri(naive)
+
+    def test_mixed_base64_subscription_keeps_naive_and_existing_links(self):
+        lines = [
+            vless(UUID1, "one.example.com"),
+            "naive+quic://alice:secret@naive.example.com:443#Naive",
+        ]
+        wrapped = base64.b64encode("\n".join(lines).encode()).decode()
+
         self.assertEqual(tuple(lines), local_checker.parse_subscription_text(wrapped).lines)
 
     def test_empty_or_unrelated_input_is_rejected(self):
@@ -99,6 +118,47 @@ class SubscriptionImportTests(unittest.TestCase):
         current_opener.assert_called_once_with()
         opener.open.assert_called_once()
 
+    def test_fetch_subscription_accepts_base64_naive_response(self):
+        naive = "naive+https://alice:secret@naive.example.com:443#Naive"
+
+        class Response(io.BytesIO):
+            headers: dict[str, str] = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self.close()
+
+        opener = mock.Mock()
+        opener.open.return_value = Response(base64.b64encode(naive.encode()))
+        with mock.patch.object(
+            local_checker, "_current_system_proxy_opener", return_value=opener
+        ):
+            imported = local_checker.fetch_subscription("https://example.test/opaque")
+
+        self.assertEqual((naive,), imported.lines)
+
+    def test_fetch_error_does_not_repeat_private_subscription_url(self):
+        private_url = (
+            "https://private.example/naive/v1/"
+            "private-user-token/private-password-token#Naive"
+        )
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.URLError(
+            f"request failed for {private_url}"
+        )
+        with mock.patch.object(
+            local_checker, "_current_system_proxy_opener", return_value=opener
+        ):
+            with self.assertRaises(local_checker.LocalCheckError) as raised:
+                local_checker.fetch_subscription(private_url)
+
+        message = str(raised.exception)
+        self.assertIn("<redacted-url>", message)
+        self.assertNotIn("private-user-token", message)
+        self.assertNotIn("private-password-token", message)
+
 
 class ReportTests(unittest.TestCase):
     def result(self, index: int, uri: str, active: bool, delay: int | None):
@@ -142,6 +202,23 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(1, payload["fast_keys"])
             self.assertEqual(1, payload["unsupported_keys"])
             self.assertEqual(2, payload["results"][0]["successes"])
+
+    def test_active_results_support_naive_without_public_builder_changes(self):
+        uri = "naive+https://alice:secret@naive.example.com:443#Naive"
+        target = healthcheck.ProbeTarget(0, "wv-0000", uri, "naive", {})
+        result = healthcheck.ProbeResult(
+            target, True, 75, attempts=2, successes=2
+        )
+        report = local_checker.CheckReport(
+            candidates=(uri,),
+            results=(result,),
+            conversion_unsupported={},
+            runtime_rejected={},
+            engine_version="sing-box test",
+            attempts=2,
+        )
+
+        self.assertEqual((result,), report.active_results)
 
 
 class RepeatedProbeTests(unittest.TestCase):
