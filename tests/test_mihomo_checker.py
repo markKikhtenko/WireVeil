@@ -373,6 +373,63 @@ class ImportTests(unittest.TestCase):
         self.assertEqual("ok", parsed.parse_status)
         self.assertEqual(["trojan", "vless"], [node.protocol for node in parsed.nodes])
 
+    def test_naive_https_uri_parses_credentials_parameters_and_name(self):
+        uri = (
+            "naive+https://user:p%40ss@edge.example.com?"
+            "sni=cover.example.com&insecure_concurrency=2&"
+            "extra-headers=X-Test%3A+value%0D%0AAuthorization%3A+Bearer%20private"
+            "#Fast%20Naive"
+        )
+
+        parsed = mihomo_checker.parse_source_text(source("src-naive"), uri)
+
+        self.assertEqual("ok", parsed.parse_status)
+        self.assertEqual(1, len(parsed.nodes))
+        node = parsed.nodes[0]
+        self.assertEqual("naive", node.protocol)
+        self.assertEqual("edge.example.com", node.server)
+        self.assertEqual(443, node.port)
+        self.assertEqual("Fast Naive", node.source_original_names["src-naive"])
+        self.assertEqual("user", node.proxy["username"])
+        self.assertEqual("p@ss", node.proxy["password"])
+        self.assertFalse(node.proxy["quic"])
+        self.assertEqual({"server_name": "cover.example.com"}, node.proxy["tls"])
+        self.assertEqual(2, node.proxy["insecure_concurrency"])
+        self.assertEqual("value", node.proxy["extra_headers"]["X-Test"])
+
+    def test_mixed_base64_subscription_keeps_naive_and_existing_protocols(self):
+        text = (
+            "naive+quic://alice:secret@quic.example.com:8443#QUIC\n"
+            f"vless://{UUID_A}@vless.example.com:443?security=tls#VLESS\n"
+            "naive+https://bob:secret@https.example.com#HTTPS\n"
+        )
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+        parsed = mihomo_checker.parse_source_text(source("src-naive-mixed"), encoded)
+
+        self.assertEqual("ok", parsed.parse_status)
+        self.assertEqual(
+            ["naive", "vless", "naive"],
+            [node.protocol for node in parsed.nodes],
+        )
+        self.assertTrue(parsed.nodes[0].proxy["quic"])
+        self.assertEqual(8443, parsed.nodes[0].port)
+        self.assertFalse(parsed.nodes[2].proxy["quic"])
+
+    def test_naive_share_uri_is_redacted_from_diagnostics(self):
+        safe = mihomo_checker.sanitize_text(
+            "failed naive+https://private-user:private-password@edge.example.com:443#Node"
+        )
+        self.assertNotIn("private-user", safe)
+        self.assertNotIn("private-password", safe)
+        self.assertIn("naive+https://edge.example.com:443/<redacted>", safe)
+
+        json_log = mihomo_checker.sanitize_text(
+            '{"username":"private-user","password":"private-password"}'
+        )
+        self.assertNotIn("private-user", json_log)
+        self.assertNotIn("private-password", json_log)
+
     def test_partial_source_keeps_supported_and_unsupported_entries(self):
         parsed = parsed_source(
             source("src-partial"),
@@ -550,6 +607,108 @@ class DeduplicationTests(unittest.TestCase):
             variants.append(proxy)
         ids = {mihomo_checker.proxy_node_id(vless_proxy()), *(mihomo_checker.proxy_node_id(item) for item in variants)}
         self.assertEqual(5, len(ids))
+
+    def test_naive_names_do_not_change_connection_identity(self):
+        first = mihomo_checker.parse_source_text(
+            source("src-naive-a"),
+            "naive+https://user:password@edge.example.com#First",
+        )
+        second = mihomo_checker.parse_source_text(
+            source("src-naive-b"),
+            "naive+https://user:password@edge.example.com#Second",
+        )
+
+        merged = mihomo_checker.merge_nodes([first, second])
+
+        self.assertEqual(1, len(merged))
+        self.assertEqual(["src-naive-a", "src-naive-b"], merged[0].source_ids)
+
+
+class NaiveRuntimeTests(unittest.TestCase):
+    @staticmethod
+    def node(uri: str = "naive+https://user:password@edge.example.com#Naive"):
+        parsed = mihomo_checker.parse_source_text(source("src-naive"), uri)
+        return parsed.nodes[0]
+
+    def test_sing_box_config_has_no_direct_fallback_and_uses_loopback_ports(self):
+        node = self.node("naive+quic://user:password@edge.example.com:8443#Naive")
+
+        config = mihomo_checker._sing_box_runtime_config(
+            [node], 19090, "private-controller-secret", 19091
+        )
+
+        self.assertEqual("WIREVEIL", config["route"]["final"])
+        self.assertEqual("127.0.0.1", config["inbounds"][0]["listen"])
+        self.assertEqual(19091, config["inbounds"][0]["listen_port"])
+        self.assertNotIn("direct", {outbound["type"] for outbound in config["outbounds"]})
+        outbound = config["outbounds"][0]
+        self.assertEqual("naive", outbound["type"])
+        self.assertTrue(outbound["quic"])
+        self.assertEqual("user", outbound["username"])
+        self.assertEqual("password", outbound["password"])
+
+    def test_missing_optional_core_is_classified_per_naive_node(self):
+        accepted, rejected = mihomo_checker.validate_sing_box_nodes(
+            None,
+            [self.node()],
+        )
+
+        self.assertEqual([], accepted)
+        self.assertEqual(1, len(rejected))
+        self.assertEqual("not_tested", rejected[0].overall_status)
+        self.assertEqual("SING_BOX_NOT_FOUND", rejected[0].error_code)
+
+    def test_multi_core_runtime_replaces_cross_core_port_collisions(self):
+        classic = parsed_source(source("src-classic"), [vless_proxy()]).nodes[0]
+        with mock.patch(
+            "scripts.mihomo_checker._free_local_port",
+            side_effect=(19090, 19091, 19090, 19091, 19092, 19093),
+        ):
+            runtime = mihomo_checker.MultiCoreRuntime(
+                Path("mihomo.exe"),
+                Path("sing-box.exe"),
+                [classic, self.node()],
+            )
+
+        ports = {
+            runtime.mihomo.port,
+            runtime.mihomo.proxy_port,
+            runtime.sing_box.port,
+            runtime.sing_box.proxy_port,
+        }
+        self.assertEqual({19090, 19091, 19092, 19093}, ports)
+
+    def test_external_ip_request_is_forced_through_explicit_local_proxy(self):
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                self.close()
+
+        opener = mock.Mock()
+        opener.open.return_value = Response(b'{"ip":"203.0.113.8"}')
+        with mock.patch.object(
+            mihomo_checker.urllib.request,
+            "build_opener",
+            return_value=opener,
+        ) as build_opener:
+            address, code, summary = mihomo_checker._external_ip_through_proxy(
+                "http://127.0.0.1:19091",
+                timeout_ms=1000,
+            )
+
+        handler = build_opener.call_args.args[0]
+        self.assertEqual(
+            {
+                "http": "http://127.0.0.1:19091",
+                "https": "http://127.0.0.1:19091",
+            },
+            handler.proxies,
+        )
+        self.assertEqual("203.0.113.8", address)
+        self.assertIsNone(code)
+        self.assertIsNone(summary)
 
 
 class RepresentativeSamplingTests(unittest.TestCase):
@@ -834,6 +993,63 @@ class BatchRunnerTests(unittest.TestCase):
             report = mihomo_checker.BatchRunner().run(binary=Path("mihomo.exe"), source_specs=(spec,))
         self.assertEqual("not_tested", report.node_results[0].overall_status)
         self.assertEqual("MIHOMO_START_FAILED", report.node_results[0].error_code)
+
+    def test_missing_sing_box_does_not_stop_mihomo_nodes(self):
+        spec = source("src-mixed-cores")
+        proxies = [
+            vless_proxy("VLESS"),
+            {
+                "name": "Naive",
+                "type": "naive",
+                "server": "naive.example.com",
+                "port": 443,
+                "username": "private-user",
+                "password": "private-password",
+                "quic": False,
+                "tls": {},
+            },
+        ]
+
+        class Runtime:
+            version = "Mihomo test"
+
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with (
+            mock.patch(
+                "scripts.mihomo_checker.read_source_text",
+                return_value=source_yaml(proxies),
+            ),
+            mock.patch(
+                "scripts.mihomo_checker.validate_runtime_nodes",
+                side_effect=lambda _binary, nodes, **_kwargs: (list(nodes), []),
+            ),
+            mock.patch("scripts.mihomo_checker.MihomoRuntime", Runtime),
+            mock.patch(
+                "scripts.mihomo_checker.api_delay",
+                return_value=mihomo_checker.DelayResult(True, 40),
+            ),
+            mock.patch("scripts.mihomo_checker._direct_baseline", return_value="ok") as direct_baseline,
+        ):
+            report = mihomo_checker.BatchRunner().run(
+                binary=Path("mihomo.exe"),
+                sing_box_binary=None,
+                source_specs=(spec,),
+                selected_services=(),
+            )
+
+        direct_baseline.assert_not_called()
+        by_protocol = {result.node.protocol: result for result in report.node_results}
+        self.assertEqual("good", by_protocol["vless"].overall_status)
+        self.assertEqual("not_tested", by_protocol["naive"].overall_status)
+        self.assertEqual("SING_BOX_NOT_FOUND", by_protocol["naive"].error_code)
 
     def test_no_testable_nodes_skips_direct_network_baseline(self):
         spec = source("src-bad")
@@ -1546,6 +1762,24 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(8, payload["test_environment"]["base_workers_effective"])
         self.assertIn("vless", payload["capability_matrix"]["runtime_tested_protocols"])
 
+    def test_sing_box_diagnostics_are_redacted_and_declared_as_supplemental(self):
+        report = diagnostic_report()
+        report.sing_box_version = "sing-box version 1.14.0"
+        report.sing_box_stderr_summary = (
+            '{"username":"naive-private-user","password":"naive-private-password"}'
+        )
+
+        payload = mihomo_checker.report_payload(report)
+        encoded = json.dumps(payload, ensure_ascii=False)
+
+        self.assertEqual("sing-box", payload["engine"]["supplemental"]["name"])
+        self.assertEqual(
+            "sing-box",
+            payload["capability_matrix"]["core_by_protocol"]["naive"],
+        )
+        self.assertNotIn("naive-private-user", encoded)
+        self.assertNotIn("naive-private-password", encoded)
+
     def test_public_exports_never_contain_credentials(self):
         report = diagnostic_report()
         with tempfile.TemporaryDirectory() as name:
@@ -1584,6 +1818,24 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(UUID_A, proxy["uuid"])
         self.assertEqual("PRIVATE-KEY-MATERIAL-DO-NOT-LEAK", proxy["private-key"])
         self.assertEqual("/socket", proxy["ws-opts"]["path"])
+
+    def test_private_yaml_export_does_not_add_naive_support(self):
+        report = diagnostic_report()
+        report.node_results[0].overall_status = "good"
+        naive = mihomo_checker.parse_source_text(
+            source("src-naive-export"),
+            "naive+https://user:password@edge.example.com#Naive",
+        ).nodes[0]
+        report.node_results.append(
+            mihomo_checker.NodeResult(node=naive, overall_status="good")
+        )
+
+        with tempfile.TemporaryDirectory() as name:
+            path = Path(name) / "private.yaml"
+            mihomo_checker.export_private_yaml(report, path)
+            payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(["vless"], [proxy["type"] for proxy in payload["proxies"]])
 
 
 class SourceStoreTests(unittest.TestCase):
@@ -1699,6 +1951,26 @@ class MockUiTests(unittest.TestCase):
             MihomoCheckerTab._tree_sort_value("доступен · 95 ms"),
             MihomoCheckerTab._tree_sort_value("доступен · 240 ms"),
         )
+
+    def test_protocol_filter_selects_naive_results(self):
+        parsed = mihomo_checker.parse_source_text(
+            source("src-ui-naive"),
+            "naive+https://user:password@edge.example.com#Naive",
+        )
+        result = mihomo_checker.NodeResult(parsed.nodes[0], overall_status="good")
+        tab = object.__new__(MihomoCheckerTab)
+        tab.source_filter_var = mock.Mock()
+        tab.source_filter_var.get.return_value = "Все источники"
+        tab.status_filter_var = mock.Mock()
+        tab.status_filter_var.get.return_value = "Все статусы"
+        tab.protocol_filter_var = mock.Mock()
+        tab.protocol_filter_var.get.return_value = "naive"
+        tab.service_filter_var = mock.Mock()
+        tab.service_filter_var.get.return_value = "Все сервисы"
+
+        self.assertTrue(tab._passes_node_filters(result, "src-ui-naive"))
+        tab.protocol_filter_var.get.return_value = "vless"
+        self.assertFalse(tab._passes_node_filters(result, "src-ui-naive"))
 
     def test_live_result_updates_existing_tree_row_without_full_rebuild(self):
         spec = source("src-ui", "UI")

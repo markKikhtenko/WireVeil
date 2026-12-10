@@ -88,6 +88,25 @@ def find_mihomo() -> Path | None:
     return None
 
 
+def find_sing_box() -> Path | None:
+    roots = [
+        Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)),
+        Path(sys.executable).resolve().parent,
+        Path(__file__).resolve().parent,
+    ]
+    for root in roots:
+        for name in ("sing-box.exe", "sing-box"):
+            candidate = root / name
+            if candidate.is_file():
+                return candidate
+    development = Path(__file__).resolve().parent / ".wireveil-singbox-1.14.0"
+    if development.is_dir():
+        matches = sorted(development.rglob("sing-box.exe"))
+        if matches:
+            return matches[0]
+    return None
+
+
 class _MultilineDialog(tk.Toplevel):
     def __init__(
         self,
@@ -301,11 +320,13 @@ class MihomoCheckerTab(ttk.Frame):
     )
     NODE_COLUMNS = (
         "source", "name", "protocol", "status", "base", "endpoint", "latency",
+        "external_ip",
         *(service.key for service in mihomo_checker.SERVICE_DEFINITIONS),
         "error",
     )
     OVERVIEW_COLUMNS = (
-        "source", "name", "protocol", "status", "base", "chatgpt", "instagram", "spotify", "error"
+        "source", "name", "protocol", "status", "base", "chatgpt", "instagram",
+        "spotify", "error"
     )
 
     def __init__(
@@ -352,11 +373,12 @@ class MihomoCheckerTab(ttk.Frame):
             item.name: tk.BooleanVar(value=item.name in mihomo_checker.DEFAULT_SERVICES)
             for item in mihomo_checker.SERVICE_DEFINITIONS
         }
-        self.status_var = tk.StringVar(value="Добавьте один или несколько Mihomo/Clash YAML источников.")
+        self.status_var = tk.StringVar(value="Добавьте Mihomo/Clash YAML или share-ссылки, включая NaïveProxy.")
         self.summary_var = tk.StringVar(value="Свежих результатов нет")
         self.progress_var = tk.DoubleVar(value=0)
         self.source_filter_var = tk.StringVar(value="Все источники")
         self.status_filter_var = tk.StringVar(value="Все статусы")
+        self.protocol_filter_var = tk.StringVar(value="Все протоколы")
         self.service_filter_var = tk.StringVar(value="Все сервисы")
         self.log_stage_filter_var = tk.StringVar(value="Все этапы")
         self.log_error_only_var = tk.BooleanVar(value=False)
@@ -453,7 +475,7 @@ class MihomoCheckerTab(ttk.Frame):
         )
         for text, command in (
             ("Один URL", self._add_url), ("Несколько URL", self._add_urls),
-            ("Файл или каталог…", self._add_files), ("Вставить YAML", self._add_text),
+            ("Файл или каталог…", self._add_files), ("Вставить YAML / share URI", self._add_text),
         ):
             self.add_source_menu.add_command(label=text, command=command)
         self.add_source_button = ttk.Menubutton(
@@ -613,34 +635,37 @@ class MihomoCheckerTab(ttk.Frame):
         filters = ttk.Frame(nodes_page, style="Mihomo.Panel.TFrame", padding=(6, 4))
         filters.pack(fill="x")
         ttk.Label(filters, text="Источник", style="Mihomo.Panel.TLabel").grid(row=0, column=0, padx=(0, 3))
-        self.source_filter = ttk.Combobox(filters, textvariable=self.source_filter_var, state="readonly", width=24, style="Mihomo.TCombobox")
+        self.source_filter = ttk.Combobox(filters, textvariable=self.source_filter_var, state="readonly", width=20, style="Mihomo.TCombobox")
         self.source_filter.grid(row=0, column=1, padx=(0, 5), sticky="ew")
         ttk.Label(filters, text="Статус", style="Mihomo.Panel.TLabel").grid(row=0, column=2, padx=(0, 3))
-        self.status_filter = ttk.Combobox(filters, textvariable=self.status_filter_var, state="readonly", width=14, values=("Все статусы", "good", "partial", "failed", "unsupported", "not_tested"), style="Mihomo.TCombobox")
+        self.status_filter = ttk.Combobox(filters, textvariable=self.status_filter_var, state="readonly", width=11, values=("Все статусы", "good", "partial", "failed", "unsupported", "not_tested"), style="Mihomo.TCombobox")
         self.status_filter.grid(row=0, column=3, padx=(0, 5))
+        ttk.Label(filters, text="Протокол", style="Mihomo.Panel.TLabel").grid(row=0, column=4, padx=(0, 3))
+        self.protocol_filter = ttk.Combobox(filters, textvariable=self.protocol_filter_var, state="readonly", width=8, values=("Все протоколы",), style="Mihomo.TCombobox")
+        self.protocol_filter.grid(row=0, column=5, padx=(0, 5))
         service_filter_values = ["Все сервисы"]
         for service in mihomo_checker.SERVICE_DEFINITIONS:
             service_filter_values.extend((f"{service.name}: доступен", f"{service.name}: ошибка"))
-        self.service_filter = ttk.Combobox(filters, textvariable=self.service_filter_var, state="readonly", width=23, values=service_filter_values, style="Mihomo.TCombobox")
-        self.service_filter.grid(row=0, column=4, padx=(0, 5))
-        self.table_mode = ttk.Combobox(filters, textvariable=self.table_mode_var, state="readonly", width=10, values=("Обзор", "Подробно"), style="Mihomo.TCombobox")
-        self.table_mode.grid(row=0, column=5, padx=(0, 5))
+        self.service_filter = ttk.Combobox(filters, textvariable=self.service_filter_var, state="readonly", width=17, values=service_filter_values, style="Mihomo.TCombobox")
+        self.service_filter.grid(row=0, column=6, padx=(0, 5))
+        self.table_mode = ttk.Combobox(filters, textvariable=self.table_mode_var, state="readonly", width=9, values=("Обзор", "Подробно"), style="Mihomo.TCombobox")
+        self.table_mode.grid(row=0, column=7, padx=(0, 5))
         self.column_menu = tk.Menu(self, tearoff=False)
         self.column_visibility = {column: tk.BooleanVar(value=column in self.OVERVIEW_COLUMNS) for column in self.NODE_COLUMNS}
         for column in self.NODE_COLUMNS:
             self.column_menu.add_checkbutton(label=column, variable=self.column_visibility[column], command=self._apply_visible_columns)
-        ttk.Menubutton(filters, text="Столбцы", menu=self.column_menu, style="Mihomo.TButton").grid(row=0, column=6)
+        ttk.Menubutton(filters, text="Столбцы", menu=self.column_menu, style="Mihomo.TButton").grid(row=0, column=8)
         filters.columnconfigure(1, weight=1)
-        for widget in (self.source_filter, self.status_filter, self.service_filter):
+        for widget in (self.source_filter, self.status_filter, self.protocol_filter, self.service_filter):
             widget.bind("<<ComboboxSelected>>", lambda _event: self._refresh_node_tree())
         self.table_mode.bind("<<ComboboxSelected>>", self._table_mode_changed)
 
         node_frame = ttk.Frame(nodes_page, style="Mihomo.TFrame")
         node_frame.pack(fill="both", expand=True)
         self.node_tree = ttk.Treeview(node_frame, columns=self.NODE_COLUMNS, show="headings", selectmode="extended", style="Mihomo.Treeview", height=4)
-        self.node_headings = {"source": "Источник", "name": "Имя", "protocol": "Протокол", "endpoint": "Endpoint", "status": "Статус", "base": "HTTPS", "latency": "мс", "error": "Причина"}
+        self.node_headings = {"source": "Источник", "name": "Имя", "protocol": "Протокол", "endpoint": "Endpoint", "status": "Статус", "base": "HTTPS", "latency": "мс", "external_ip": "Внешний IP", "error": "Причина"}
         self.node_headings.update({item.key: item.name for item in mihomo_checker.SERVICE_DEFINITIONS})
-        widths = {"source": 190, "name": 190, "protocol": 80, "status": 100, "base": 85, "endpoint": 180, "latency": 70, "error": 250}
+        widths = {"source": 190, "name": 190, "protocol": 80, "status": 100, "base": 85, "endpoint": 180, "latency": 70, "external_ip": 120, "error": 250}
         for column in self.NODE_COLUMNS:
             self.node_tree.heading(column, text=self.node_headings[column], command=lambda selected=column: self._sort_node_tree(selected))
             self.node_tree.column(column, width=widths.get(column, 95), minwidth=55, stretch=column in {"source", "name", "error"})
@@ -857,6 +882,8 @@ class MihomoCheckerTab(ttk.Frame):
             f"Статус: {result.overall_status}",
             f"Состояние этапа: {result.check_state}",
             f"Проверено: {result.checked_at or '—'}",
+            f"Внешний IP: {result.external_ip or '—'}",
+            f"Ошибка внешнего IP: {result.external_ip_error_code or '—'}",
             *base_lines,
             *(service_lines or ["Сервисы: не проверялись"]),
             f"Категория: {result.error_category or mihomo_checker.error_category_for_code(result.error_code) or '—'}",
@@ -974,7 +1001,7 @@ class MihomoCheckerTab(ttk.Frame):
     def _add_files(self) -> None:
         names = filedialog.askopenfilenames(
             parent=self,
-            title="Добавить Mihomo/Clash YAML",
+            title="Добавить YAML или подписку share URI",
             filetypes=(("Подписки и каталоги", "*.yaml *.yml *.txt *.csv"), ("Все файлы", "*.*")),
         )
         additions: list[mihomo_checker.SourceSpec] = []
@@ -993,7 +1020,10 @@ class MihomoCheckerTab(ttk.Frame):
         name = simpledialog.askstring("Имя источника", "Имя / метка вставленной подписки:", parent=self)
         if not name or not name.strip():
             return
-        value = self._dialog_text("Вставить подписку", "Вставьте Mihomo/Clash YAML. Содержимое будет сохранено локально и может содержать секреты.")
+        value = self._dialog_text(
+            "Вставить подписку",
+            "Вставьте Mihomo/Clash YAML, отдельную share-ссылку или TXT/Base64-список. Содержимое будет сохранено локально и может содержать секреты.",
+        )
         if value:
             self._append_sources([mihomo_checker.SourceSpec(mihomo_checker.new_source_id(), name.strip(), "text", value)])
 
@@ -1176,7 +1206,7 @@ class MihomoCheckerTab(ttk.Frame):
             count = len(self.sources)
             self.summary_var.set(
                 f"Источников: {count} · результатов пока нет"
-                if count else "Источников пока нет · добавьте URL или YAML"
+                if count else "Источников пока нет · добавьте URL, YAML или share URI"
             )
         self._update_source_actions()
 
@@ -1205,6 +1235,10 @@ class MihomoCheckerTab(ttk.Frame):
         status_filter = self.status_filter_var.get()
         if status_filter != "Все статусы" and result.overall_status != status_filter:
             return False
+        protocol_variable = getattr(self, "protocol_filter_var", None)
+        protocol_filter = protocol_variable.get() if protocol_variable is not None else "Все протоколы"
+        if protocol_filter != "Все протоколы" and result.node.protocol != protocol_filter:
+            return False
         service_filter = self.service_filter_var.get()
         if service_filter != "Все сервисы":
             name, expected_label = service_filter.rsplit(": ", 1)
@@ -1229,6 +1263,7 @@ class MihomoCheckerTab(ttk.Frame):
             f"{result.base_successes}/{result.base_attempts}" if result.base_attempts else "—",
             f"{node.server}:{node.port or '—'}",
             result.base_latency_ms if result.base_latency_ms is not None else "—",
+            result.external_ip or "—",
         ]
         values.extend(
             self._service_cell(result.services.get(item.name))
@@ -1242,6 +1277,7 @@ class MihomoCheckerTab(ttk.Frame):
     def _update_node_rows(self, results: list[mihomo_checker.NodeResult]) -> None:
         if not results:
             return
+        self._refresh_protocol_filter_values()
         source_names = {item.source_id: item.name for item in self.sources}
         for result in results:
             for source_id in result.node.source_ids:
@@ -1267,6 +1303,7 @@ class MihomoCheckerTab(ttk.Frame):
                     )
 
     def _refresh_node_tree(self) -> None:
+        self._refresh_protocol_filter_values()
         self.node_tree.delete(*self.node_tree.get_children())
         source_names = {item.source_id: item.name for item in self.sources}
         results = (
@@ -1286,6 +1323,22 @@ class MihomoCheckerTab(ttk.Frame):
                     values=self._node_row_values(result, source_id, source_names),
                     tags=(result.overall_status,),
                 )
+
+    def _refresh_protocol_filter_values(self) -> None:
+        if not hasattr(self, "protocol_filter") or not hasattr(self, "protocol_filter_var"):
+            return
+        results = (
+            self.report.node_results
+            if self.report is not None
+            else list(self.live_results.values())
+        )
+        values = [
+            "Все протоколы",
+            *sorted({result.node.protocol for result in results}),
+        ]
+        self.protocol_filter.configure(values=values)
+        if self.protocol_filter_var.get() not in values:
+            self.protocol_filter_var.set("Все протоколы")
         if self.node_sort_column is not None:
             self._apply_tree_sort(
                 self.node_tree, self.node_sort_column, self.node_sort_descending
@@ -1434,6 +1487,7 @@ class MihomoCheckerTab(ttk.Frame):
             try:
                 report = self.runner.run(
                     binary=binary,
+                    sing_box_binary=find_sing_box(),
                     source_specs=sources,
                     selected_services=services,
                     attempts=attempts,
@@ -1490,7 +1544,10 @@ class MihomoCheckerTab(ttk.Frame):
             for item in results
         )
         checked = sum(item.overall_status != "not_tested" for item in results)
-        self.kpi_vars["nodes"].set(f"Узлы {len(results)}")
+        naive_count = sum(item.node.protocol == "naive" for item in results)
+        self.kpi_vars["nodes"].set(
+            f"Узлы {len(results)}" + (f"\nNaïve {naive_count}" if naive_count else "")
+        )
         self.kpi_vars["https"].set(
             f"HTTPS прошло {https_passed}\nСервисы ожидают {services_pending}"
         )
@@ -1519,6 +1576,8 @@ class MihomoCheckerTab(ttk.Frame):
             f"частично: {statuses.count('partial')}",
             f"проблем: {statuses.count('failed') + statuses.count('unsupported')}",
         ]
+        if naive_count:
+            summary_parts.append(f"Naïve: {naive_count}")
         if progress is not None and progress.rate_per_minute is not None:
             summary_parts.append(f"{progress.rate_per_minute:.0f}/мин")
             summary_parts.append(

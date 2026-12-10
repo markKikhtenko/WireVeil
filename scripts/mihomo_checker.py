@@ -10,6 +10,8 @@ export.
 from __future__ import annotations
 
 import concurrent.futures
+import base64
+import binascii
 import csv
 import hashlib
 import io
@@ -57,7 +59,14 @@ BASE_WORKERS_ALLOWED = (8, 16, 24)
 SERVICE_WORKERS_MAX = 8
 ENDPOINT_CONCURRENCY_MAX = 8
 SUPPORTED_PROTOCOLS = frozenset(
-    {"vless", "trojan", "ss", "vmess", "hysteria", "hysteria2", "tuic"}
+    {"vless", "trojan", "ss", "vmess", "hysteria", "hysteria2", "tuic", "naive"}
+)
+SING_BOX_PROTOCOLS = frozenset({"naive"})
+MIHOMO_PROTOCOLS = SUPPORTED_PROTOCOLS - SING_BOX_PROTOCOLS
+SING_BOX_SELECTOR = "WIREVEIL"
+EXTERNAL_IP_TESTS = (
+    "https://api.ipify.org?format=json",
+    "https://1.1.1.1/cdn-cgi/trace",
 )
 BASE_TESTS = (
     ("gstatic", "https://www.gstatic.com/generate_204", "204"),
@@ -75,6 +84,13 @@ DEFAULT_SERVICES = (
 class MihomoCheckError(RuntimeError):
     """A safe, user-presentable checker failure."""
 
+    def __init__(self, code: str, summary: str):
+        super().__init__(summary)
+        self.code = code
+        self.summary = sanitize_text(summary)
+
+
+class CoreUnavailableError(RuntimeError):
     def __init__(self, code: str, summary: str):
         super().__init__(summary)
         self.code = code
@@ -209,6 +225,9 @@ class NodeResult:
     error_summary: str | None = None
     error_category: str | None = None
     base_endpoint_results: dict[str, list[DelayResult]] = field(default_factory=dict)
+    external_ip: str | None = None
+    external_ip_error_code: str | None = None
+    external_ip_error_summary: str | None = None
     checked_at: str | None = None
     check_state: str = "pending"
 
@@ -228,6 +247,8 @@ class BatchReport:
     effective_workers: int = BASE_WORKERS_DEFAULT
     adaptive_events: list[dict[str, object]] = field(default_factory=list)
     mihomo_stderr_summary: str | None = None
+    sing_box_version: str | None = None
+    sing_box_stderr_summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -529,16 +550,29 @@ def source_specs_from_file(path: Path) -> list[SourceSpec]:
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
-_URL_RE = re.compile(r"https?://[^\s\]\[<>'\"]+", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(?:naive\+)?(?:https|quic)://[^\s\]\[<>'\"]+",
+    re.IGNORECASE,
+)
 _LONG_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9_\-+/=]{24,}(?![A-Za-z0-9])")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [^-]*(?:PRIVATE|SECRET)[^-]*-----.*?-----END [^-]+-----",
     re.IGNORECASE | re.DOTALL,
 )
 _SENSITIVE_FIELD_RE = re.compile(
-    r"(?i)\b(password|passwd|uuid|private[-_ ]?key|token|secret|authorization|auth)\b"
-    r"(\s*[:=]\s*|\s+)([^,;\s}\]]+|\"[^\"]*\"|'[^']*')"
+    r"(?i)\b(username|password|passwd|uuid|private[-_ ]?key|token|secret|authorization|auth)\b"
+    r"(?:[\"']?)(\s*[:=]\s*|\s+)([^,;\s}\]]+|\"[^\"]*\"|'[^']*')"
 )
+
+_SHARE_SCHEME_PATTERN = (
+    r"(?:naive\+https|naive\+quic|vless|trojan|ss|vmess|hysteria2|hysteria|hy2|tuic)"
+)
+_SHARE_URI_RE = re.compile(
+    rf"(?i){_SHARE_SCHEME_PATTERN}://.*?"
+    rf"(?={_SHARE_SCHEME_PATTERN}://|[\s<>\"']|$)"
+)
+_BASE64_TEXT_RE = re.compile(r"^[A-Za-z0-9+/=_\-\s]+$")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 
 def redact_url(value: str) -> str:
@@ -837,14 +871,127 @@ def _sing_box_share_proxy(uri: str, name: str) -> dict[str, object]:
     return proxy
 
 
+def _extract_share_uris(text: str) -> list[str]:
+    """Extract current share links plus Naive from plain/Base64 text.
+
+    This intentionally mirrors the collector's single-wrapper behaviour while
+    keeping Naive support local to Checker.  The subscription collector and
+    generated public feeds are not changed by this feature.
+    """
+    direct = _SHARE_URI_RE.findall(text)
+    if direct:
+        return direct
+    stripped = text.strip()
+    if not stripped or not _BASE64_TEXT_RE.fullmatch(stripped):
+        return []
+    compact = "".join(stripped.split())
+    padded = compact + "=" * (-len(compact) % 4)
+    try:
+        decoded = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8-sig")
+    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, ValueError):
+        return []
+    return _SHARE_URI_RE.findall(decoded)
+
+
+def _naive_extra_headers(value: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if not value:
+        return headers
+    for raw_line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not raw_line:
+            continue
+        name, separator, header_value = raw_line.partition(":")
+        name = name.strip()
+        header_value = header_value.strip()
+        if not separator or not _HEADER_NAME_RE.fullmatch(name):
+            raise ValueError("invalid Naive extra header")
+        if any(ord(character) < 32 and character != "\t" for character in header_value):
+            raise ValueError("invalid Naive extra header value")
+        headers[name] = header_value
+    return headers
+
+
+def _naive_share_proxy(uri: str, name: str) -> dict[str, object]:
+    parsed = urllib.parse.urlsplit(uri)
+    scheme = parsed.scheme.casefold()
+    if scheme not in {"naive+https", "naive+quic"} or not parsed.hostname:
+        raise ValueError("invalid Naive URI")
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ValueError("invalid Naive port") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid Naive port")
+    query = _uri_query(uri)
+    proxy: dict[str, object] = {
+        "name": name,
+        "type": "naive",
+        "server": parsed.hostname,
+        "port": port,
+        "username": urllib.parse.unquote(parsed.username or ""),
+        "password": urllib.parse.unquote(parsed.password or ""),
+        "quic": scheme == "naive+quic",
+        "tls": {},
+    }
+    server_name = _query_first(query, "sni", "server_name", "servername")
+    if server_name:
+        proxy["tls"] = {"server_name": server_name}
+    extra_headers = _naive_extra_headers(
+        _query_first(query, "extra-headers", "extra_headers")
+    )
+    if extra_headers:
+        proxy["extra_headers"] = extra_headers
+    concurrency = _query_first(query, "insecure-concurrency", "insecure_concurrency")
+    if concurrency:
+        try:
+            parsed_concurrency = int(concurrency)
+        except ValueError as exc:
+            raise ValueError("invalid Naive insecure concurrency") from exc
+        if parsed_concurrency < 0:
+            raise ValueError("invalid Naive insecure concurrency")
+        proxy["insecure_concurrency"] = parsed_concurrency
+    for query_keys, output_key in (
+        (("stream-receive-window", "stream_receive_window"), "stream_receive_window"),
+        (
+            ("quic-session-receive-window", "quic_session_receive_window"),
+            "quic_session_receive_window",
+        ),
+    ):
+        value = _query_first(query, *query_keys)
+        if value:
+            proxy[output_key] = value
+    udp_over_tcp = _query_first(query, "udp-over-tcp", "udp_over_tcp", "uot")
+    if udp_over_tcp.casefold() in {"1", "true", "yes", "on"}:
+        proxy["udp_over_tcp"] = True
+    congestion = _query_first(
+        query, "quic-congestion-control", "quic_congestion_control"
+    ).casefold()
+    if congestion:
+        if congestion not in {"bbr", "bbr2", "cubic", "reno"}:
+            raise ValueError("invalid Naive QUIC congestion control")
+        proxy["quic_congestion_control"] = congestion
+    return proxy
+
+
 def _share_uri_proxies(text: str) -> tuple[list[dict[str, object]], list[SourceIssue]] | None:
-    uris = build.extract_uris(text)
+    uris = _extract_share_uris(text)
     if not uris:
         return None
     proxies: list[dict[str, object]] = []
     issues: list[SourceIssue] = []
     for index, uri in enumerate(uris):
         try:
+            scheme = urllib.parse.urlsplit(uri).scheme.casefold()
+            if scheme in {"naive+https", "naive+quic"}:
+                parsed_uri = urllib.parse.urlsplit(uri)
+                endpoint = f"{parsed_uri.hostname or ''}:{parsed_uri.port or 443}"
+                fragment = urllib.parse.unquote(parsed_uri.fragment).strip()
+                name = fragment or f"NAIVE · {endpoint}"
+                proxy = _naive_share_proxy(uri, name)
+                proxies.append(proxy)
+                continue
             parsed = build.parse_uri(uri)
             endpoint = f"{parsed.server}:{parsed.port}"
             fragment = urllib.parse.unquote(urllib.parse.urlsplit(uri).fragment).strip()
@@ -864,6 +1011,26 @@ def _share_uri_proxies(text: str) -> tuple[list[dict[str, object]], list[SourceI
             continue
         proxies.append(proxy)
     return proxies, issues
+
+
+def _normalise_naive_proxy(proxy: Mapping[str, object]) -> dict[str, object]:
+    copied = dict(proxy)
+    if str(copied.get("type", "")).strip().casefold() != "naive":
+        return copied
+    if "port" not in copied and "server_port" in copied:
+        copied["port"] = copied["server_port"]
+    if not copied.get("name") and copied.get("tag"):
+        copied["name"] = copied["tag"]
+    copied.pop("server_port", None)
+    copied.pop("tag", None)
+    if "extra_headers" not in copied and "extra-headers" in copied:
+        copied["extra_headers"] = copied["extra-headers"]
+    copied.pop("extra-headers", None)
+    tls = copied.get("tls")
+    if not isinstance(tls, Mapping):
+        server_name = copied.get("servername") or copied.get("sni")
+        copied["tls"] = {"server_name": str(server_name)} if server_name else {}
+    return copied
 
 
 def parse_source_text(spec: SourceSpec, text: str) -> ParsedSource:
@@ -944,6 +1111,7 @@ def parse_source_text(spec: SourceSpec, text: str) -> ParsedSource:
         if not all(isinstance(key, str) for key in proxy):
             result.issues.append(SourceIssue("INVALID_NODE", "Ключи параметров прокси должны быть строками", index))
             continue
+        proxy = _normalise_naive_proxy(proxy)
         node = _node_from_proxy(proxy, spec, index)
         result.nodes.append(node)
         result.protocol_counts[node.protocol] = result.protocol_counts.get(node.protocol, 0) + 1
@@ -1239,7 +1407,12 @@ def representative_sample(
     return selected, metadata
 
 
-def _runtime_config(nodes: Sequence[NodeRecord], controller_port: int, secret: str) -> dict[str, object]:
+def _runtime_config(
+    nodes: Sequence[NodeRecord],
+    controller_port: int,
+    secret: str,
+    proxy_port: int | None = None,
+) -> dict[str, object]:
     proxies: list[dict[str, object]] = []
     runtime_names: list[str] = []
     for node in nodes:
@@ -1247,7 +1420,7 @@ def _runtime_config(nodes: Sequence[NodeRecord], controller_port: int, secret: s
         proxy["name"] = node.runtime_name
         proxies.append(proxy)
         runtime_names.append(node.runtime_name)
-    return {
+    config: dict[str, object] = {
         "allow-lan": False,
         "bind-address": "127.0.0.1",
         "mode": "rule",
@@ -1259,6 +1432,93 @@ def _runtime_config(nodes: Sequence[NodeRecord], controller_port: int, secret: s
         "proxy-groups": [{"name": "WIREVEIL", "type": "select", "proxies": runtime_names or ["DIRECT"]}],
         "rules": ["MATCH,WIREVEIL"],
     }
+    if proxy_port is not None:
+        config["mixed-port"] = proxy_port
+    return config
+
+
+def _sing_box_outbound(node: NodeRecord) -> dict[str, object]:
+    proxy = node.proxy
+    outbound: dict[str, object] = {
+        "type": "naive",
+        "tag": node.runtime_name,
+        "server": node.server,
+        "server_port": node.port,
+        "username": str(proxy.get("username") or ""),
+        "password": str(proxy.get("password") or ""),
+        "quic": bool(proxy.get("quic")),
+        "tls": {"enabled": True},
+    }
+    tls = proxy.get("tls")
+    if isinstance(tls, Mapping):
+        server_name = tls.get("server_name") or tls.get("servername") or tls.get("sni")
+        if server_name:
+            outbound["tls"] = {
+                "enabled": True,
+                "server_name": str(server_name),
+            }
+    extra_headers = proxy.get("extra_headers")
+    if isinstance(extra_headers, Mapping):
+        outbound["extra_headers"] = {
+            str(key): str(value) for key, value in extra_headers.items()
+        }
+    for key in (
+        "insecure_concurrency",
+        "stream_receive_window",
+        "udp_over_tcp",
+        "quic_congestion_control",
+        "quic_session_receive_window",
+    ):
+        value = proxy.get(key)
+        if value not in (None, "", [], {}):
+            outbound[key] = value
+    return outbound
+
+
+def _sing_box_runtime_config(
+    nodes: Sequence[NodeRecord],
+    controller_port: int,
+    secret: str,
+    proxy_port: int | None = None,
+) -> dict[str, object]:
+    tags = [node.runtime_name for node in nodes]
+    if not tags:
+        raise ValueError("sing-box Naive runtime requires at least one node")
+    config: dict[str, object] = {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "outbounds": [
+            *(_sing_box_outbound(node) for node in nodes),
+            {
+                "type": "selector",
+                "tag": SING_BOX_SELECTOR,
+                "outbounds": tags,
+                "default": tags[0],
+                "interrupt_exist_connections": True,
+            },
+        ],
+        "route": {
+            "final": SING_BOX_SELECTOR,
+            "default_domain_resolver": "local",
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": f"127.0.0.1:{controller_port}",
+                "secret": secret,
+            }
+        },
+    }
+    if proxy_port is not None:
+        config["inbounds"] = [
+            {
+                "type": "mixed",
+                "tag": "wireveil-probe-in",
+                "listen": "127.0.0.1",
+                "listen_port": proxy_port,
+                "set_system_proxy": False,
+            }
+        ]
+    return config
 
 
 def _hidden_process_options() -> dict[str, object]:
@@ -1341,6 +1601,61 @@ def _write_private_yaml(path: Path, payload: Mapping[str, object]) -> None:
         path.chmod(0o600)
     except OSError:
         pass
+
+
+def _write_private_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.write_text(
+        json.dumps(dict(payload), ensure_ascii=False),
+        encoding="utf-8",
+        newline="\n",
+    )
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _check_sing_box_config(
+    binary: Path,
+    config_path: Path,
+    timeout: float = 30.0,
+    *,
+    cancel_event: threading.Event | None = None,
+    process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+) -> tuple[bool, str]:
+    process: subprocess.Popen[str] | None = None
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "CANCELLED"
+    try:
+        process = subprocess.Popen(
+            [str(binary), "check", "-c", str(config_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **_hidden_process_options(),
+        )
+        if process_callback is not None:
+            process_callback(process)
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process(process)
+                return False, "CANCELLED"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_process(process)
+                return False, "TIMEOUT"
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.2, remaining))
+                detail = sanitize_text((stdout or "") + " " + (stderr or ""), 800)
+                return process.returncode == 0, detail
+            except subprocess.TimeoutExpired:
+                continue
+    except OSError as exc:
+        return False, sanitize_text(exc)
+    finally:
+        if process_callback is not None and process is not None:
+            process_callback(None)
 
 
 def validate_runtime_nodes(
@@ -1520,6 +1835,211 @@ def validate_runtime_nodes(
     return accepted, results
 
 
+def validate_sing_box_nodes(
+    binary: Path | None,
+    nodes: Sequence[NodeRecord],
+    *,
+    cancel_event: threading.Event | None = None,
+    process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    progress_callback: Callable[[int, int, int, str], None] | None = None,
+    max_checks: int = MAX_VALIDATION_CHECKS,
+) -> tuple[list[NodeRecord], list[NodeResult]]:
+    """Validate Naive nodes without making the optional core fatal."""
+    all_nodes = list(nodes)
+    if not all_nodes:
+        return [], []
+
+    def unavailable(code: str, summary: str) -> tuple[list[NodeRecord], list[NodeResult]]:
+        return [], [
+            NodeResult(
+                node=node,
+                overall_status="not_tested",
+                error_code=code,
+                error_summary=summary,
+                error_category=error_category_for_code(code),
+            )
+            for node in all_nodes
+        ]
+
+    if binary is None or not binary.is_file():
+        return unavailable(
+            "SING_BOX_NOT_FOUND",
+            "sing-box для проверки NaïveProxy не найден; остальные протоколы проверяются Mihomo",
+        )
+    if os.name == "nt" and not binary.with_name("libcronet.dll").is_file():
+        return unavailable(
+            "SING_BOX_NAIVE_UNAVAILABLE",
+            "Рядом с sing-box.exe отсутствует libcronet.dll для NaïveProxy",
+        )
+    if max_checks < 1:
+        raise ValueError("max_checks must be positive")
+
+    position = {node.node_id: index for index, node in enumerate(all_nodes)}
+    accepted: list[NodeRecord] = []
+    results: list[NodeResult] = []
+
+    def notify(checks: int, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback(len(accepted) + len(results), len(all_nodes), checks, message)
+
+    def add_unresolved(items: Sequence[NodeRecord], code: str, summary: str) -> None:
+        existing = {item.node.node_id for item in results}
+        existing.update(item.node_id for item in accepted)
+        for node in items:
+            if node.node_id in existing:
+                continue
+            results.append(
+                NodeResult(
+                    node=node,
+                    overall_status="not_tested",
+                    error_code=code,
+                    error_summary=summary,
+                    error_category=error_category_for_code(code),
+                )
+            )
+            existing.add(node.node_id)
+
+    with tempfile.TemporaryDirectory(prefix="wireveil-sing-box-validate-") as name:
+        root = Path(name)
+        pending: list[list[NodeRecord]] = [all_nodes]
+        checks = 0
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                add_unresolved(
+                    [item for batch in pending for item in batch],
+                    "CANCELLED",
+                    "Валидация sing-box остановлена пользователем",
+                )
+                break
+            batch = pending.pop()
+            if checks >= max_checks:
+                add_unresolved(
+                    [*batch, *(item for queued in pending for item in queued)],
+                    "SING_BOX_VALIDATION_LIMIT",
+                    "Достигнут безопасный предел проверок конфигурации sing-box",
+                )
+                break
+            checks += 1
+            path = root / f"batch-{checks}.json"
+            _write_private_json(
+                path,
+                _sing_box_runtime_config(
+                    batch,
+                    _free_local_port(),
+                    secrets.token_urlsafe(32),
+                ),
+            )
+            notify(checks, f"Проверка sing-box пакета из {len(batch)} Naïve-узлов")
+            valid, detail = _check_sing_box_config(
+                binary,
+                path,
+                cancel_event=cancel_event,
+                process_callback=process_callback,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                add_unresolved(
+                    [*batch, *(item for queued in pending for item in queued)],
+                    "CANCELLED",
+                    "Валидация sing-box остановлена пользователем",
+                )
+                break
+            if valid:
+                accepted.extend(batch)
+                notify(checks, f"sing-box принял пакет из {len(batch)} Naïve-узлов")
+                continue
+            if detail == "TIMEOUT":
+                add_unresolved(
+                    [*batch, *(item for queued in pending for item in queued)],
+                    "SING_BOX_CONFIG_TIMEOUT",
+                    "sing-box не завершил проверку конфигурации за отведённое время",
+                )
+                break
+            if len(batch) == 1:
+                results.append(
+                    NodeResult(
+                        node=batch[0],
+                        overall_status="not_tested",
+                        error_code="SING_BOX_CONFIG_REJECTED",
+                        error_summary="sing-box отклонил параметры этого Naïve-узла",
+                        error_category="invalid_configuration",
+                    )
+                )
+                notify(checks, "Локализован Naïve-узел с отклонённой конфигурацией")
+                continue
+            middle = len(batch) // 2
+            pending.append(batch[middle:])
+            pending.append(batch[:middle])
+
+    accepted.sort(key=lambda item: position[item.node_id])
+    results.sort(key=lambda item: position[item.node.node_id])
+    return accepted, results
+
+
+def _external_ip_from_body(body: bytes) -> str | None:
+    text = body.decode("utf-8", errors="replace").strip()
+    candidates: list[str] = []
+    try:
+        payload = json.loads(text)
+    except (ValueError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, Mapping) and isinstance(payload.get("ip"), str):
+        candidates.append(payload["ip"])
+    for line in text.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key.strip().casefold() == "ip":
+            candidates.append(value.strip())
+    candidates.append(text)
+    for candidate in candidates:
+        try:
+            return str(ipaddress.ip_address(candidate.strip()))
+        except ValueError:
+            continue
+    return None
+
+
+class _ForcedLoopbackProxyHandler(urllib.request.ProxyHandler):
+    """Proxy handler that cannot honor environment NO_PROXY bypass rules."""
+
+    def proxy_open(self, req, proxy, type):  # type: ignore[no-untyped-def]
+        original_type = req.type
+        proxy_type, _user, _password, host_port = urllib.request._parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = original_type
+        req.set_proxy(urllib.parse.unquote(host_port), proxy_type)
+        if original_type == proxy_type or original_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
+def _external_ip_through_proxy(
+    proxy_url: str,
+    *,
+    timeout_ms: int,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve the egress IP through an explicit local proxy only."""
+    opener = urllib.request.build_opener(
+        _ForcedLoopbackProxyHandler({"http": proxy_url, "https": proxy_url})
+    )
+    last_code = "EXTERNAL_IP_CHECK_FAILED"
+    last_summary = "Не удалось определить внешний IP через проверяемый узел"
+    for url in EXTERNAL_IP_TESTS:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "WireVeilChecker/1.0", "Accept": "application/json,text/plain"},
+        )
+        try:
+            with opener.open(request, timeout=(timeout_ms / 1000) + 3) as response:
+                address = _external_ip_from_body(response.read(16 * 1024))
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            last_code, last_summary = classify_probe_error(exc)
+            continue
+        if address is not None:
+            return address, None, None
+        last_code = "INVALID_EXTERNAL_IP_RESPONSE"
+        last_summary = "Сервис внешнего IP вернул некорректный ответ"
+    return None, last_code, last_summary
+
+
 class MihomoRuntime:
     """A single isolated Mihomo process shared by all node probes."""
 
@@ -1536,27 +2056,62 @@ class MihomoRuntime:
         self.cancel_event = cancel_event
         self.validation_process_callback = validation_process_callback
         self.port = _free_local_port()
+        self.proxy_port = _free_local_port()
+        while self.proxy_port == self.port:
+            self.proxy_port = _free_local_port()
         self.secret = secrets.token_urlsafe(32)
         self.process: subprocess.Popen[str] | None = None
         self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._log_handle: io.TextIOWrapper | None = None
         self._log_path: Path | None = None
         self._stop_lock = threading.Lock()
+        self._selection_lock = threading.Lock()
         self.version = "unknown"
         self.log_summary: str | None = None
+        self.engine_name = "Mihomo"
 
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
-    def _request(self, path: str, timeout: float = 2.0) -> bytes:
+    def _request(
+        self,
+        path: str,
+        timeout: float = 2.0,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+    ) -> bytes:
         request = urllib.request.Request(
             self.base_url + path,
             headers={"Authorization": f"Bearer {self.secret}"},
+            method=method,
+            data=data,
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(request, timeout=timeout) as response:
             return response.read(64 * 1024)
+
+    def request_for_node(self, _node: NodeRecord, path: str, timeout: float) -> bytes:
+        return self._request(path, timeout=timeout)
+
+    def external_ip(
+        self, node: NodeRecord, *, timeout_ms: int
+    ) -> tuple[str | None, str | None, str | None]:
+        with self._selection_lock:
+            try:
+                self._request(
+                    f"/proxies/{urllib.parse.quote(SING_BOX_SELECTOR, safe='')}",
+                    timeout=3.0,
+                    method="PUT",
+                    data=json.dumps({"name": node.runtime_name}).encode("utf-8"),
+                )
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                return None, "CONTROLLER_UNAVAILABLE", sanitize_text(exc)
+            return _external_ip_through_proxy(
+                f"http://127.0.0.1:{self.proxy_port}",
+                timeout_ms=timeout_ms,
+            )
 
     def start(self) -> None:
         if not self.binary.is_file():
@@ -1568,7 +2123,10 @@ class MihomoRuntime:
         config_path = root / "config.yaml"
         log_path = root / "mihomo.log"
         self._log_path = log_path
-        _write_private_yaml(config_path, _runtime_config(self.nodes, self.port, self.secret))
+        _write_private_yaml(
+            config_path,
+            _runtime_config(self.nodes, self.port, self.secret, self.proxy_port),
+        )
         valid, detail = _check_config(
             self.binary,
             config_path,
@@ -1652,29 +2210,323 @@ class MihomoRuntime:
         self.stop()
 
 
+class SingBoxRuntime:
+    """Isolated sing-box process used only for NaiveProxy nodes."""
+
+    def __init__(
+        self,
+        binary: Path,
+        nodes: Sequence[NodeRecord],
+        *,
+        cancel_event: threading.Event | None = None,
+        validation_process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    ):
+        self.binary = binary
+        self.nodes = tuple(nodes)
+        self.cancel_event = cancel_event
+        self.validation_process_callback = validation_process_callback
+        self.port = _free_local_port()
+        self.proxy_port = _free_local_port()
+        while self.proxy_port == self.port:
+            self.proxy_port = _free_local_port()
+        self.secret = secrets.token_urlsafe(32)
+        self.process: subprocess.Popen[str] | None = None
+        self._temporary: tempfile.TemporaryDirectory[str] | None = None
+        self._log_handle: io.TextIOWrapper | None = None
+        self._log_path: Path | None = None
+        self._stop_lock = threading.Lock()
+        self._selection_lock = threading.Lock()
+        self.version = "unknown"
+        self.log_summary: str | None = None
+        self.engine_name = "sing-box"
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _request(
+        self,
+        path: str,
+        timeout: float = 2.0,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+    ) -> bytes:
+        request = urllib.request.Request(
+            self.base_url + path,
+            headers={"Authorization": f"Bearer {self.secret}"},
+            method=method,
+            data=data,
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=timeout) as response:
+            return response.read(64 * 1024)
+
+    def request_for_node(self, _node: NodeRecord, path: str, timeout: float) -> bytes:
+        return self._request(path, timeout=timeout)
+
+    def external_ip(
+        self, node: NodeRecord, *, timeout_ms: int
+    ) -> tuple[str | None, str | None, str | None]:
+        with self._selection_lock:
+            try:
+                self._request(
+                    f"/proxies/{urllib.parse.quote(SING_BOX_SELECTOR, safe='')}",
+                    timeout=3.0,
+                    method="PUT",
+                    data=json.dumps({"name": node.runtime_name}).encode("utf-8"),
+                )
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                return None, "CONTROLLER_UNAVAILABLE", sanitize_text(exc)
+            return _external_ip_through_proxy(
+                f"http://127.0.0.1:{self.proxy_port}",
+                timeout_ms=timeout_ms,
+            )
+
+    def start(self) -> None:
+        if not self.binary.is_file():
+            raise MihomoCheckError("SING_BOX_NOT_FOUND", "sing-box для NaïveProxy не найден")
+        if os.name == "nt" and not self.binary.with_name("libcronet.dll").is_file():
+            raise MihomoCheckError(
+                "SING_BOX_NAIVE_UNAVAILABLE",
+                "Рядом с sing-box.exe отсутствует libcronet.dll для NaïveProxy",
+            )
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise MihomoCheckError("CANCELLED", "Запуск sing-box отменён")
+        self._temporary = tempfile.TemporaryDirectory(prefix="wireveil-sing-box-naive-")
+        root = Path(self._temporary.name)
+        config_path = root / "config.json"
+        log_path = root / "sing-box.log"
+        self._log_path = log_path
+        _write_private_json(
+            config_path,
+            _sing_box_runtime_config(
+                self.nodes,
+                self.port,
+                self.secret,
+                self.proxy_port,
+            ),
+        )
+        valid, detail = _check_sing_box_config(
+            self.binary,
+            config_path,
+            cancel_event=self.cancel_event,
+            process_callback=self.validation_process_callback,
+        )
+        if not valid:
+            self.stop()
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise MihomoCheckError("CANCELLED", "Запуск sing-box отменён")
+            if detail == "TIMEOUT":
+                raise MihomoCheckError(
+                    "SING_BOX_CONFIG_TIMEOUT",
+                    "sing-box не завершил проверку конфигурации за отведённое время",
+                )
+            raise MihomoCheckError(
+                "SING_BOX_CONFIG_REJECTED",
+                detail or "sing-box отклонил конфигурацию NaïveProxy",
+            )
+        try:
+            completed = subprocess.run(
+                [str(self.binary), "version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **_hidden_process_options(),
+            )
+            first_line = (completed.stdout or "").splitlines()
+            self.version = sanitize_text(first_line[0], 160) if first_line else "unknown"
+        except (OSError, subprocess.SubprocessError):
+            self.version = "unknown"
+        self._log_handle = log_path.open("w", encoding="utf-8")
+        try:
+            self.process = subprocess.Popen(
+                [str(self.binary), "run", "-c", str(config_path)],
+                stdout=self._log_handle,
+                stderr=subprocess.STDOUT,
+                text=True,
+                **_hidden_process_options(),
+            )
+        except OSError as exc:
+            self.stop()
+            raise MihomoCheckError("SING_BOX_START_FAILED", sanitize_text(exc)) from exc
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self.stop()
+                raise MihomoCheckError("CANCELLED", "Запуск sing-box отменён")
+            process = self.process
+            if process is None or process.poll() is not None:
+                self.stop()
+                raise MihomoCheckError(
+                    "SING_BOX_START_FAILED",
+                    "Процесс sing-box завершился при запуске NaïveProxy",
+                )
+            try:
+                self._request("/proxies", timeout=1.0)
+                return
+            except (OSError, ValueError, urllib.error.URLError):
+                time.sleep(0.1)
+        self.stop()
+        raise MihomoCheckError(
+            "SING_BOX_START_FAILED",
+            "Локальный API sing-box не запустился",
+        )
+
+    def stop(self) -> None:
+        with self._stop_lock:
+            process = self.process
+            self.process = None
+            if process is not None:
+                _terminate_process(process)
+            if self._log_handle is not None:
+                self._log_handle.close()
+                self._log_handle = None
+            if self._log_path is not None and self._log_path.is_file():
+                try:
+                    raw_log = self._log_path.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[-50_000:]
+                    self.log_summary = sanitize_text(raw_log, 8_000) or None
+                except OSError:
+                    self.log_summary = None
+            self._log_path = None
+            if self._temporary is not None:
+                self._temporary.cleanup()
+                self._temporary = None
+
+
+class MultiCoreRuntime:
+    """Route each node to its core while keeping failures isolated."""
+
+    def __init__(
+        self,
+        mihomo_binary: Path,
+        sing_box_binary: Path | None,
+        nodes: Sequence[NodeRecord],
+        *,
+        cancel_event: threading.Event | None = None,
+        validation_process_callback: Callable[[subprocess.Popen[str] | None], None] | None = None,
+    ):
+        mihomo_nodes = [node for node in nodes if node.protocol in MIHOMO_PROTOCOLS]
+        naive_nodes = [node for node in nodes if node.protocol in SING_BOX_PROTOCOLS]
+        self.mihomo = (
+            MihomoRuntime(
+                mihomo_binary,
+                mihomo_nodes,
+                cancel_event=cancel_event,
+                validation_process_callback=validation_process_callback,
+            )
+            if mihomo_nodes
+            else None
+        )
+        self.sing_box = (
+            SingBoxRuntime(
+                sing_box_binary,
+                naive_nodes,
+                cancel_event=cancel_event,
+                validation_process_callback=validation_process_callback,
+            )
+            if naive_nodes and sing_box_binary is not None
+            else None
+        )
+        used_ports: set[int] = set()
+        for runtime in (self.mihomo, self.sing_box):
+            if runtime is None:
+                continue
+            for attribute in ("port", "proxy_port"):
+                if not hasattr(runtime, attribute):
+                    continue
+                candidate = int(getattr(runtime, attribute))
+                while candidate in used_ports:
+                    candidate = _free_local_port()
+                setattr(runtime, attribute, candidate)
+                used_ports.add(candidate)
+        self.errors: dict[str, MihomoCheckError] = {}
+        self.version = "unknown"
+        self.sing_box_version: str | None = None
+        self.log_summary: str | None = None
+        self.sing_box_log_summary: str | None = None
+
+    def start(self) -> None:
+        for key, runtime in (("mihomo", self.mihomo), ("sing_box", self.sing_box)):
+            if runtime is None:
+                continue
+            try:
+                runtime.start()
+            except MihomoCheckError as exc:
+                self.errors[key] = exc
+        if self.mihomo is not None and "mihomo" not in self.errors:
+            self.version = self.mihomo.version
+        if self.sing_box is not None and "sing_box" not in self.errors:
+            self.sing_box_version = self.sing_box.version
+
+    def _runtime_for(self, node: NodeRecord) -> MihomoRuntime | SingBoxRuntime:
+        key = "sing_box" if node.protocol in SING_BOX_PROTOCOLS else "mihomo"
+        error = self.errors.get(key)
+        if error is not None:
+            raise CoreUnavailableError(error.code, error.summary)
+        runtime = self.sing_box if key == "sing_box" else self.mihomo
+        if runtime is None:
+            code = "SING_BOX_NOT_FOUND" if key == "sing_box" else "MIHOMO_NOT_FOUND"
+            raise CoreUnavailableError(code, "Ядро проверки для узла недоступно")
+        return runtime
+
+    def request_for_node(self, node: NodeRecord, path: str, timeout: float) -> bytes:
+        return self._runtime_for(node).request_for_node(node, path, timeout)
+
+    def external_ip(
+        self, node: NodeRecord, *, timeout_ms: int
+    ) -> tuple[str | None, str | None, str | None]:
+        try:
+            runtime = self._runtime_for(node)
+            probe = getattr(runtime, "external_ip", None)
+            if not callable(probe):
+                return None, None, None
+            return probe(node, timeout_ms=timeout_ms)
+        except CoreUnavailableError as exc:
+            return None, exc.code, exc.summary
+
+    def stop(self) -> None:
+        if self.mihomo is not None:
+            self.mihomo.stop()
+            self.log_summary = getattr(self.mihomo, "log_summary", None)
+        if self.sing_box is not None:
+            self.sing_box.stop()
+            self.sing_box_log_summary = getattr(self.sing_box, "log_summary", None)
+
+
 def error_category_for_code(code: str | None) -> str | None:
     if not code:
         return None
-    if code.startswith("CONTROLLER_") or code.startswith("MIHOMO_START"):
+    if (
+        code.startswith("CONTROLLER_")
+        or code.startswith("MIHOMO_START")
+        or code in {"SING_BOX_NOT_FOUND", "SING_BOX_NAIVE_UNAVAILABLE"}
+        or code.startswith("SING_BOX_START")
+    ):
         return "controller_api"
     if code in {
         "TIMEOUT", "DNS_ERROR", "PROXY_CONNECT_FAILED", "TLS_ERROR",
-        "HTTPS_CHECK_FAILED", "UNSTABLE_BASE_HTTPS",
+        "HTTPS_CHECK_FAILED", "UNSTABLE_BASE_HTTPS", "EXTERNAL_IP_CHECK_FAILED",
     }:
         return "network"
     if code in {"PROXY_PROBE_HTTP_503", "PROXY_PROBE_HTTP_504", "PROXY_PROBE_UNAVAILABLE"}:
         return "probe_infrastructure"
-    if code.startswith("MIHOMO_") or code in {
+    if code.startswith("MIHOMO_") or code.startswith("SING_BOX_CONFIG") or code in {
         "INVALID_NODE", "PARSE_ERROR", "PROXY_CONFIGURATION_ERROR",
     }:
         return "invalid_configuration"
     if code in {"UNSUPPORTED_PROTOCOL", "UNSUPPORTED_FORMAT", "EXTERNAL_PROVIDER_NOT_EXPANDED"}:
         return "unsupported"
-    if code in {"SITE_HTTP_STATUS", "SITE_PARTIAL"}:
+    if code in {"SITE_HTTP_STATUS", "SITE_PARTIAL", "INVALID_EXTERNAL_IP_RESPONSE"}:
         return "target_service"
     if code in {
         "SAMPLE_LIMIT", "QUICK_CHECK_LIMIT", "CANCELLED", "NOT_TESTED",
-        "SERVICE_CHECK_INCOMPLETE",
+        "SERVICE_CHECK_INCOMPLETE", "SING_BOX_VALIDATION_LIMIT",
     }:
         return "not_tested"
     return "other"
@@ -1757,7 +2609,7 @@ def _classify_probe_http_error(status: int, reason: str | None) -> tuple[str, st
 
 
 def api_delay(
-    runtime: MihomoRuntime,
+    runtime: MihomoRuntime | SingBoxRuntime | MultiCoreRuntime,
     node: NodeRecord,
     *,
     url: str,
@@ -1771,8 +2623,19 @@ def api_delay(
     for retry in range(TRANSIENT_PROBE_RETRIES + 1):
         try:
             with limiter:
+                if isinstance(runtime, (MihomoRuntime, SingBoxRuntime, MultiCoreRuntime)):
+                    raw = runtime.request_for_node(
+                        node,
+                        path,
+                        (timeout_ms / 1000) + 3,
+                    )
+                else:
+                    raw = runtime._request(  # type: ignore[union-attr]
+                        path,
+                        timeout=(timeout_ms / 1000) + 3,
+                    )
                 payload = json.loads(
-                    runtime._request(path, timeout=(timeout_ms / 1000) + 3).decode("utf-8")
+                    raw.decode("utf-8")
                 )
             delay = int(payload["delay"])
             if delay < 0:
@@ -1793,6 +2656,13 @@ def api_delay(
                 error_category=category,
                 controller_http_status=status or None,
                 diagnostic_reason=reason,
+            )
+        except CoreUnavailableError as exc:
+            return DelayResult(
+                False,
+                error_code=exc.code,
+                error_summary=exc.summary,
+                error_category=error_category_for_code(exc.code),
             )
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", exc)
@@ -1975,6 +2845,12 @@ def _probe_services_node(
         result.error_summary = sanitize_text("Недоступны: " + ", ".join(failed_services))
         result.error_category = "target_service"
         result.check_state = "complete"
+    elif result.external_ip_error_code:
+        result.overall_status = "partial"
+        result.error_code = result.external_ip_error_code
+        result.error_summary = result.external_ip_error_summary
+        result.error_category = error_category_for_code(result.error_code)
+        result.check_state = "complete"
     elif result.base_successes < result.base_attempts:
         result.overall_status = "partial"
         result.error_code = "UNSTABLE_BASE_HTTPS"
@@ -1987,6 +2863,29 @@ def _probe_services_node(
         result.error_summary = None
         result.error_category = None
         result.check_state = "complete"
+    return result
+
+
+def _probe_external_ip_node(
+    runtime: MihomoRuntime | SingBoxRuntime | MultiCoreRuntime,
+    result: NodeResult,
+    *,
+    timeout_ms: int,
+    cancel_event: threading.Event,
+) -> NodeResult:
+    if cancel_event.is_set():
+        return result
+    probe = getattr(runtime, "external_ip", None)
+    if not callable(probe):
+        return result
+    address, error_code, error_summary = probe(
+        result.node,
+        timeout_ms=timeout_ms,
+    )
+    result.external_ip = address
+    result.external_ip_error_code = error_code
+    result.external_ip_error_summary = sanitize_text(error_summary) if error_summary else None
+    result.checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
     return result
 
 
@@ -2410,6 +3309,17 @@ class CheckpointStore:
                 error_summary=raw.get("error_summary") if isinstance(raw.get("error_summary"), str) else None,
                 error_category=raw.get("error_category") if isinstance(raw.get("error_category"), str) else None,
                 base_endpoint_results=endpoints,
+                external_ip=raw.get("external_ip") if isinstance(raw.get("external_ip"), str) else None,
+                external_ip_error_code=(
+                    raw.get("external_ip_error_code")
+                    if isinstance(raw.get("external_ip_error_code"), str)
+                    else None
+                ),
+                external_ip_error_summary=(
+                    raw.get("external_ip_error_summary")
+                    if isinstance(raw.get("external_ip_error_summary"), str)
+                    else None
+                ),
                 checked_at=raw.get("checked_at") if isinstance(raw.get("checked_at"), str) else None,
                 check_state=raw.get("check_state") if isinstance(raw.get("check_state"), str) else "services_pending",
             )
@@ -2434,6 +3344,13 @@ class CheckpointStore:
                 key: [_delay_checkpoint_payload(item) for item in values]
                 for key, values in result.base_endpoint_results.items()
             },
+            "external_ip": result.external_ip,
+            "external_ip_error_code": result.external_ip_error_code,
+            "external_ip_error_summary": (
+                sanitize_text(result.external_ip_error_summary)
+                if result.external_ip_error_summary
+                else None
+            ),
             "checked_at": result.checked_at or datetime.now().astimezone().isoformat(timespec="seconds"),
             "check_state": result.check_state,
         }
@@ -2474,7 +3391,7 @@ class BatchRunner:
 
     def __init__(self) -> None:
         self.cancel_event = threading.Event()
-        self._runtime: MihomoRuntime | None = None
+        self._runtime: MihomoRuntime | MultiCoreRuntime | None = None
         self._validation_process: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
 
@@ -2499,6 +3416,7 @@ class BatchRunner:
         self,
         *,
         binary: Path,
+        sing_box_binary: Path | None = None,
         source_specs: Sequence[SourceSpec],
         selected_services: Sequence[str] = DEFAULT_SERVICES,
         attempts: int = 2,
@@ -2767,7 +3685,9 @@ class BatchRunner:
             )
         direct_baseline = "skipped"
         engine_version = "unknown"
+        sing_box_version: str | None = None
         runtime_log_summary: str | None = None
+        sing_box_log_summary: str | None = None
         validation_total = len(supported)
         validation_processed = 0
         validation_results: list[NodeResult] = []
@@ -2778,7 +3698,7 @@ class BatchRunner:
             f"Пакетная валидация {validation_total} поддерживаемых узлов",
             force=True,
         )
-        if supported and not self.cancel_event.is_set():
+        if supported and not self.cancel_event.is_set() and not check_connectivity:
             supported, validation_results = validate_runtime_nodes(
                 binary,
                 supported,
@@ -2791,6 +3711,54 @@ class BatchRunner:
                     f"{message}; проверок конфигурации: {checks}",
                     force=True,
                 ),
+            )
+            for result in validation_results:
+                add_result(result)
+            validation_processed = len(supported) + len(validation_results)
+        elif supported and not self.cancel_event.is_set():
+            original_order = {node.node_id: index for index, node in enumerate(supported)}
+            mihomo_candidates = [
+                node for node in supported if node.protocol in MIHOMO_PROTOCOLS
+            ]
+            naive_candidates = [
+                node for node in supported if node.protocol in SING_BOX_PROTOCOLS
+            ]
+            if mihomo_candidates:
+                accepted_mihomo, rejected_mihomo = validate_runtime_nodes(
+                    binary,
+                    mihomo_candidates,
+                    cancel_event=self.cancel_event,
+                    process_callback=self._set_validation_process,
+                    progress_callback=lambda done, total, checks, message: reporter.emit(
+                        "validation",
+                        done,
+                        validation_total,
+                        f"{message}; проверок Mihomo: {checks}",
+                        force=True,
+                    ),
+                )
+            else:
+                accepted_mihomo, rejected_mihomo = [], []
+            accepted_naive, rejected_naive = validate_sing_box_nodes(
+                sing_box_binary,
+                naive_candidates,
+                cancel_event=self.cancel_event,
+                process_callback=self._set_validation_process,
+                progress_callback=lambda done, total, checks, message: reporter.emit(
+                    "validation",
+                    len(mihomo_candidates) + done,
+                    validation_total,
+                    f"{message}; проверок sing-box: {checks}",
+                    force=True,
+                ),
+            )
+            supported = sorted(
+                [*accepted_mihomo, *accepted_naive],
+                key=lambda node: original_order[node.node_id],
+            )
+            validation_results = sorted(
+                [*rejected_mihomo, *rejected_naive],
+                key=lambda result: original_order[result.node.node_id],
             )
             for result in validation_results:
                 add_result(result)
@@ -2841,10 +3809,15 @@ class BatchRunner:
             )
         elif supported and not self.cancel_event.is_set():
             reporter.emit(
-                "runtime", 0, 1, f"Запуск локального Mihomo с {len(supported)} узлами", force=True
+                "runtime",
+                0,
+                1,
+                f"Запуск локальных ядер для {len(supported)} узлов",
+                force=True,
             )
-            runtime = MihomoRuntime(
+            runtime = MultiCoreRuntime(
                 binary,
+                sing_box_binary,
                 supported,
                 cancel_event=self.cancel_event,
                 validation_process_callback=self._set_validation_process,
@@ -2869,16 +3842,25 @@ class BatchRunner:
                     reporter.emit("services", 1, 1, "Проверки сервисов не запускались", force=True)
                 else:
                     engine_version = runtime.version
-                    reporter.emit("runtime", 1, 1, "Локальный API Mihomo готов", force=True)
+                    sing_box_version = runtime.sing_box_version
+                    reporter.emit(
+                        "runtime",
+                        1,
+                        1,
+                        "Локальные API ядер готовы; выбор выполняется по протоколу узла",
+                        force=True,
+                    )
                     reporter.emit(
                         "https",
                         0,
                         len(supported),
-                        "Проверка прямого HTTPS baseline и базового трафика узлов",
+                        "Проверка базового HTTPS только через выбранные узлы",
                         force=True,
                     )
-                    if not self.cancel_event.is_set():
-                        direct_baseline = _direct_baseline(timeout_ms)
+                    # A direct baseline used to issue one request outside the
+                    # selected node.  Keep the report field for schema
+                    # compatibility but prohibit bypass traffic.
+                    direct_baseline = "disabled_no_bypass"
 
                     resumed_base = {
                         node.node_id: resumed_results[node.node_id]
@@ -2961,6 +3943,26 @@ class BatchRunner:
                         force=True,
                     )
 
+                    if base_passed and not self.cancel_event.is_set():
+                        ip_done = 0
+                        for result in base_passed.values():
+                            if result.external_ip is None:
+                                _probe_external_ip_node(
+                                    runtime,
+                                    result,
+                                    timeout_ms=timeout_ms,
+                                    cancel_event=self.cancel_event,
+                                )
+                            ip_done += 1
+                            if checkpoint is not None:
+                                checkpoint.update(result)
+                            reporter.emit(
+                                "https",
+                                len(supported),
+                                len(supported),
+                                f"Внешний IP проверен через узлы: {ip_done} из {len(base_passed)}",
+                            )
+
                     if self.cancel_event.is_set():
                         for result in base_passed.values():
                             result.overall_status = "not_tested"
@@ -2972,7 +3974,12 @@ class BatchRunner:
                     elif not services:
                         reporter.emit("services", 0, 0, "Проверки сервисов не выбраны", force=True)
                         for result in base_passed.values():
-                            if result.base_successes < result.base_attempts:
+                            if result.external_ip_error_code:
+                                result.overall_status = "partial"
+                                result.error_code = result.external_ip_error_code
+                                result.error_summary = result.external_ip_error_summary
+                                result.error_category = error_category_for_code(result.error_code)
+                            elif result.base_successes < result.base_attempts:
                                 result.overall_status = "partial"
                                 result.error_code = "UNSTABLE_BASE_HTTPS"
                                 result.error_summary = f"Нестабильный базовый HTTPS: {result.base_successes}/{result.base_attempts}"
@@ -3047,6 +4054,7 @@ class BatchRunner:
             finally:
                 runtime.stop()
                 runtime_log_summary = getattr(runtime, "log_summary", None)
+                sing_box_log_summary = getattr(runtime, "sing_box_log_summary", None)
                 with self._lock:
                     self._runtime = None
         elif supported:
@@ -3100,6 +4108,8 @@ class BatchRunner:
             effective_workers=effective_workers,
             adaptive_events=adaptive_events,
             mihomo_stderr_summary=runtime_log_summary,
+            sing_box_version=sing_box_version,
+            sing_box_stderr_summary=sing_box_log_summary,
         )
         reporter.emit(
             "completion",
@@ -3217,6 +4227,15 @@ def report_payload(report: BatchReport) -> dict[str, object]:
                     "error_summary": sanitize_text(result.base_error_summary) if result.base_error_summary else None,
                     "endpoints": endpoint_results,
                 },
+                "external_ip": {
+                    "address": result.external_ip,
+                    "error_code": result.external_ip_error_code,
+                    "error_summary": (
+                        sanitize_text(result.external_ip_error_summary)
+                        if result.external_ip_error_summary
+                        else None
+                    ),
+                },
                 "services": {
                     name: {
                         "status": service.status,
@@ -3249,6 +4268,15 @@ def report_payload(report: BatchReport) -> dict[str, object]:
             "name": "mihomo",
             "version": sanitize_text(report.engine_version, 160),
             "runtime_location": "Windows-local",
+            "supplemental": (
+                {
+                    "name": "sing-box",
+                    "version": sanitize_text(report.sing_box_version, 160),
+                    "protocols": sorted(SING_BOX_PROTOCOLS),
+                }
+                if report.sing_box_version
+                else None
+            ),
         },
         "test_environment": {
             "network_note": "Проверено из текущей сети ПК, не из GitHub Actions / облака",
@@ -3264,10 +4292,19 @@ def report_payload(report: BatchReport) -> dict[str, object]:
         "sampling": report.sampling,
         "capability_matrix": {
             "runtime_tested_protocols": sorted(SUPPORTED_PROTOCOLS),
+            "core_by_protocol": {
+                **{protocol: "mihomo" for protocol in sorted(MIHOMO_PROTOCOLS)},
+                **{protocol: "sing-box" for protocol in sorted(SING_BOX_PROTOCOLS)},
+            },
             "classified_only": ["anytls", "http", "socks5", "ssr", "wireguard"],
             "note": "classified_only protocols are reported as unsupported and are not probed",
         },
         "mihomo_stderr_summary": sanitize_text(report.mihomo_stderr_summary, 8_000) if report.mihomo_stderr_summary else None,
+        "sing_box_stderr_summary": (
+            sanitize_text(report.sing_box_stderr_summary, 8_000)
+            if report.sing_box_stderr_summary
+            else None
+        ),
         "sources": sources,
         "nodes": nodes,
         "totals": {
@@ -3283,6 +4320,7 @@ def report_payload(report: BatchReport) -> dict[str, object]:
                 item.base_attempts > 0 and item.base_successes >= base_required
                 for item in report.node_results
             ),
+            "external_ip_confirmed": sum(bool(item.external_ip) for item in report.node_results),
             "services_pending": sum(
                 item.base_successes > 0
                 and item.check_state in {"services_pending", "services_running"}
@@ -3306,10 +4344,16 @@ def summary_markdown(report: BatchReport) -> str:
         "",
         f"- Сформирован: {report.generated_at}",
         f"- Движок: {sanitize_text(report.engine_version, 160)}",
+        *(
+            [f"- Дополнительное ядро NaïveProxy: {sanitize_text(report.sing_box_version, 160)}"]
+            if report.sing_box_version
+            else []
+        ),
         f"- Источников: {totals['sources']}",
         f"- Уникальных узлов: {totals['unique_nodes']} (записей по источникам: {totals['source_node_entries']})",
         f"- Статусы: good {totals['good']}, partial {totals['partial']}, failed {totals['failed']}, unsupported {totals['unsupported']}, not_tested {totals['not_tested']}",
         f"- Базовый HTTPS пройден: {totals['base_https_passed']}; ожидают сервисы: {totals['services_pending']}",
+        f"- Внешний IP подтверждён через узел: {totals['external_ip_confirmed']}",
         f"- Ошибки инфраструктуры проверки: {totals['checker_infrastructure_errors']}",
         f"- Прямой HTTPS baseline: {report.direct_baseline}",
         f"- Выбранные сервисы: {', '.join(report.selected_services) or 'нет'}",
@@ -3371,6 +4415,7 @@ def nodes_csv(report: BatchReport) -> str:
         "source_id", "source_name", "node_id", "node_name", "protocol", "endpoint",
         "overall_status", "https_latency_ms", "https_successes", "https_attempts",
         "gstatic_status", "gstatic_latency_ms", "cloudflare_status", "cloudflare_latency_ms",
+        "external_ip", "external_ip_error_code",
     ]
     for name in service_names:
         key = SERVICE_BY_NAME[name].key
@@ -3408,6 +4453,7 @@ def nodes_csv(report: BatchReport) -> str:
                 successes = [item for item in attempts if item.success]
                 latency = next((item.latency_ms for item in successes if item.latency_ms is not None), "")
                 row.extend((f"{len(successes)}/{len(attempts)}" if attempts else "not_tested", latency))
+            row.extend((result.external_ip or "", result.external_ip_error_code or ""))
             for name in service_names:
                 service = result.services.get(name)
                 row.extend((service.status if service else "not_tested", service.latency_ms if service and service.latency_ms is not None else ""))
@@ -3457,6 +4503,8 @@ def export_private_yaml(
     for result in report.node_results:
         if result.overall_status not in allowed:
             continue
+        if result.node.protocol in SING_BOX_PROTOCOLS:
+            continue
         if source_id is not None and source_id not in result.node.source_ids:
             continue
         proxy = dict(result.node.proxy)
@@ -3477,6 +4525,7 @@ def export_private_yaml_by_source(report: BatchReport, directory: Path, statuses
         if not any(
             parsed.spec.source_id in result.node.source_ids
             and result.overall_status in allowed
+            and result.node.protocol not in SING_BOX_PROTOCOLS
             for result in report.node_results
         ):
             continue
