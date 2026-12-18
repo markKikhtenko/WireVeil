@@ -1,65 +1,6 @@
 {
   "updates": [
     {
-      "utc": "2026-12-06T07:54:27Z",
-      "msk": "2026-12-06T10:54:27+03:00",
-      "total_keys": 4209,
-      "keys_by_protocol": {
-        "vless": 1571,
-        "trojan": 1000,
-        "shadowsocks": 551,
-        "vmess": 379,
-        "hysteria": 0,
-        "hysteria2": 443,
-        "tuic": 265
-      },
-      "change": {
-        "added": 1551,
-        "removed": 1252,
-        "net": 299
-      },
-      "changes_by_protocol": {
-        "vless": {
-          "added": 668,
-          "removed": 590,
-          "net": 78
-        },
-        "trojan": {
-          "added": 422,
-          "removed": 274,
-          "net": 148
-        },
-        "shadowsocks": {
-          "added": 127,
-          "removed": 79,
-          "net": 48
-        },
-        "vmess": {
-          "added": 153,
-          "removed": 211,
-          "net": -58
-        },
-        "hysteria": {
-          "added": 0,
-          "removed": 0,
-          "net": 0
-        },
-        "hysteria2": {
-          "added": 175,
-          "removed": 91,
-          "net": 84
-        },
-        "tuic": {
-          "added": 6,
-          "removed": 7,
-          "net": -1
-        }
-      },
-      "duplicates_removed": 3771,
-      "ru_excluded": 113,
-      "subscription_sha256": "0b191684015140e7e7b1d4312692306ba948661bfb98739152d4c6923d0885d4"
-    },
-    {
       "utc": "2026-12-06T20:46:28Z",
       "msk": "2026-12-06T23:46:28+03:00",
       "total_keys": 3877,
@@ -1179,6 +1120,65 @@
       "duplicates_removed": 2405,
       "ru_excluded": 87,
       "subscription_sha256": "408e1c735510a44ad6e422839b8bd6e392dd51de87aa73bcb58ca37113bf7e76"
+    },
+    {
+      "utc": "2026-12-18T13:07:39Z",
+      "msk": "2026-12-18T16:07:39+03:00",
+      "total_keys": 5225,
+      "keys_by_protocol": {
+        "vless": 1758,
+        "trojan": 1046,
+        "shadowsocks": 1216,
+        "vmess": 715,
+        "hysteria": 0,
+        "hysteria2": 214,
+        "tuic": 276
+      },
+      "change": {
+        "added": 1582,
+        "removed": 1457,
+        "net": 125
+      },
+      "changes_by_protocol": {
+        "vless": {
+          "added": 449,
+          "removed": 431,
+          "net": 18
+        },
+        "trojan": {
+          "added": 260,
+          "removed": 340,
+          "net": -80
+        },
+        "shadowsocks": {
+          "added": 453,
+          "removed": 311,
+          "net": 142
+        },
+        "vmess": {
+          "added": 413,
+          "removed": 367,
+          "net": 46
+        },
+        "hysteria": {
+          "added": 0,
+          "removed": 0,
+          "net": 0
+        },
+        "hysteria2": {
+          "added": 7,
+          "removed": 8,
+          "net": -1
+        },
+        "tuic": {
+          "added": 0,
+          "removed": 0,
+          "net": 0
+        }
+      },
+      "duplicates_removed": 2349,
+      "ru_excluded": 76,
+      "subscription_sha256": "88bdec40ec1ccc89e4ab967c54936b4c4eaee8c9da5eaff1a1900fc4fc6045f3"
     }
   ]
 }
